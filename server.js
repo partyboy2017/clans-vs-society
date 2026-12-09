@@ -981,6 +981,8 @@ app.get('/api/me', async (req, res) => {
     isAdmin:         !!req.user.isAdmin,
     stats,
     restCooldownMs,
+    restCooldownTotalMs: REST_COOLDOWN_MS,
+    restGoldCost:    req.user.characterClass === 'CLERIC' ? 15 : 30,
     energyRegen: {
       amount:       ENERGY_REGEN_AMOUNT,
       intervalMs:   ENERGY_REGEN_INTERVAL_MS,
@@ -1120,13 +1122,17 @@ app.post('/api/action/rest', blockIfDetained, async (req, res) => {
   if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
   const { characterClass } = req.user;
 
-  // Rest now restores health only — energy regenerates passively over time.
+  // Rest restores health only (D-001) — energy comes from passive regen and items.
   // Cleric: half price
   let goldCost = 30;
   if (characterClass === 'CLERIC') goldCost = 15;
 
   try {
     const stats = await prisma.stats.findUnique({ where: { userId: req.user.id } });
+    if (!stats) return res.status(400).json({ error: 'No character yet' });
+    if (stats.travelDestination) {
+      return res.status(400).json({ error: 'You are on the road. Finish or turn back from your journey first.' });
+    }
 
     // Blessing (CLERIC_3): rest restores an extra 20 HP (still capped at maxHealth)
     let restoredHealth = stats.maxHealth;
@@ -1134,26 +1140,47 @@ app.post('/api/action/rest', blockIfDetained, async (req, res) => {
       restoredHealth = Math.min(stats.maxHealth + 20, stats.maxHealth);
     }
 
-    // Atomically enforce gold balance — no cooldown field since lastRestAt was removed.
+    // Gold balance, cooldown and "not travelling" are all enforced atomically in
+    // the WHERE so two concurrent requests can't both rest.
+    const now    = new Date();
+    const cutoff = new Date(now.getTime() - REST_COOLDOWN_MS);
     const deducted = await prisma.stats.updateMany({
       where: {
-        userId: req.user.id,
-        gold:   { gte: goldCost },
+        userId:            req.user.id,
+        gold:              { gte: goldCost },
+        travelDestination: null,
+        OR: [{ lastRestAt: null }, { lastRestAt: { lte: cutoff } }],
       },
       data: {
-        gold:         { decrement: goldCost },
-        health:       restoredHealth,
-        energy:       stats.maxEnergy,
-        lastEnergyAt: new Date(),
+        gold:       { decrement: goldCost },
+        health:     restoredHealth,
+        lastRestAt: now,
       },
     });
 
     if (deducted.count === 0) {
+      // Work out which guard failed, for a useful message.
+      const fresh = await prisma.stats.findUnique({
+        where:  { userId: req.user.id },
+        select: { gold: true, lastRestAt: true, travelDestination: true },
+      });
+      const leftMs = fresh?.lastRestAt
+        ? new Date(fresh.lastRestAt).getTime() + REST_COOLDOWN_MS - Date.now()
+        : 0;
+      if (leftMs > 0) {
+        return res.status(429).json({
+          error: `You rested too recently. You may rest again in ${formatWait(leftMs)}.`,
+          cooldownMs: leftMs,
+        });
+      }
+      if (fresh?.travelDestination) {
+        return res.status(400).json({ error: 'You are on the road. Finish or turn back from your journey first.' });
+      }
       return res.status(400).json({ error: 'Not enough gold to rest' });
     }
 
-    logActivity(req.user.id, 'training', `Rested at the Inn for ${goldCost} gold. Health and energy fully restored.`);
-    res.json({ ok: true, discounted: goldCost === 15, goldCost });
+    logActivity(req.user.id, 'training', `Rested at the Inn for ${goldCost} gold. Health fully restored.`);
+    res.json({ ok: true, discounted: goldCost === 15, goldCost, cooldownMs: REST_COOLDOWN_MS });
   } catch (e) {
     logError('/api/action/rest error:', e);
     res.status(500).json({ error: 'Something went wrong' });
@@ -2113,6 +2140,22 @@ const NPC_LOCATIONS = [
   },
 ];
 
+// Stats column holding each NPC location's last-raid time (per-location cooldown).
+const RAID_COOLDOWN_FIELD = {
+  village:  'lastRaidVillageAt',
+  caravan:  'lastRaidCaravanAt',
+  manor:    'lastRaidManorAt',
+  treasury: 'lastRaidTreasuryAt',
+};
+
+// Milliseconds left before this location can be raided again (0 = ready).
+function raidCooldownLeft(stats, locationId, now = Date.now()) {
+  const field = RAID_COOLDOWN_FIELD[locationId];
+  const last  = field && stats ? stats[field] : null;
+  if (!last) return 0;
+  return Math.max(0, new Date(last).getTime() + RAID_LOCATION_COOLDOWN_MS - now);
+}
+
 // Helper: check and clear jail/hospital status
 // Passive energy regen — call before any action that reads or spends energy.
 // Calculates how many full 5-minute intervals have passed since lastEnergyAt,
@@ -2235,7 +2278,8 @@ app.get('/api/raid/status', async (req, res) => {
     const now = new Date();
     res.json({
       stats,
-      locations:           NPC_LOCATIONS,
+      locations:           NPC_LOCATIONS.map(l => ({ ...l, cooldownMs: raidCooldownLeft(stats, l.id, now.getTime()) })),
+      raidCooldownTotalMs: RAID_LOCATION_COOLDOWN_MS,
       inJail:              stats.inJail,
       jailRemainingMs:     stats.inJail     && stats.jailUntil     ? Math.max(0, stats.jailUntil     - now) : 0,
       inHospital:          stats.inHospital,
@@ -2269,6 +2313,8 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
       if (stats.inJail)     throw { code: 'JAILED' };
       if (stats.inHospital) throw { code: 'HOSPITAL' };
       if (stats.travelDestination) throw { code: 'TRAVELING' };
+      const cooldownMs = raidCooldownLeft(stats, location.id);
+      if (cooldownMs > 0) throw { code: 'RAID_COOLDOWN', cooldownMs };
       if (stats.energy < location.energyCost) throw { code: 'NO_ENERGY' };
 
       const attackPower  = stats.strength + stats.speed + Math.floor(Math.random() * 15);
@@ -2281,6 +2327,8 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
       const outcomeData = {
         energy: { decrement: location.energyCost },
         xp:     { increment: xpGain },
+        // Start this location's cooldown whether the raid was won or lost.
+        [RAID_COOLDOWN_FIELD[location.id]]: new Date(),
       };
 
       let jailMins     = 0;
@@ -2330,6 +2378,13 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
     if (e && e.code === 'TRAVELING') return res.status(400).json({ error: 'You are on the road. Finish or turn back from your journey first.' });
     if (e && e.code === 'TARGET_TRAVELING') return res.status(400).json({ error: 'That lord is on the road and out of reach' });
     if (e && e.code === 'NO_ENERGY') return res.status(400).json({ error: 'Not enough energy' });
+    if (e && e.code === 'RAID_COOLDOWN') {
+      return res.status(429).json({
+        error: `You raided ${location.name} recently. You may raid it again in ${formatWait(e.cooldownMs)}.`,
+        cooldownMs: e.cooldownMs,
+        locationId: location.id,
+      });
+    }
     logError('/api/raid/npc error:', e);
     res.status(500).json({ error: 'Something went wrong' });
   }
@@ -3253,6 +3308,9 @@ app.get('/api/wiki', async (req, res) => {
       energyRegen:  { amount: ENERGY_REGEN_AMOUNT, intervalMinutes: ENERGY_REGEN_INTERVAL_MS / 60000 },
       trainingCooldownMinutes: TRAINING_COOLDOWN_MS / 60000,
       restCooldownMinutes: REST_COOLDOWN_MS / 60000,
+      restGoldCost: 30,
+      restGoldCostCleric: 15,
+      raidLocationCooldownMinutes: RAID_LOCATION_COOLDOWN_MS / 60000,
     };
 
     res.json({ classes, skills, zones, raidLocations, items, mechanics });

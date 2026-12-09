@@ -586,9 +586,10 @@
           <div class="action-item" id="action-rest" onclick="doAction('rest')">
             <div class="action-info">
               <div class="action-name">Rest at the Inn</div>
-              <div class="action-desc">Restore health and recover energy</div>
+              <div class="action-desc">[LORE PENDING R-002]</div>
+              <div class="action-desc" id="rest-cooldown" style="display:none;"></div>
             </div>
-            <div class="action-cost">30 GOLD<br>FULL RESTORE</div>
+            <div class="action-cost"><span id="rest-cost">30</span> GOLD<br>FULL HEALTH</div>
           </div>
         </div>
       </div>
@@ -667,6 +668,8 @@
       if (!res.ok){ window.location.href = '/'; return; }
       const data = await res.json();
       playerStats = data.stats;
+      restGoldCost = data.restGoldCost ?? 30;
+      restReadyAt  = Date.now() + (data.restCooldownMs || 0);
 
       document.getElementById('player-name').textContent = data.username;
       document.getElementById('greeting').textContent = `Welcome back, ${data.username}`;
@@ -729,9 +732,29 @@
     }
   }
 
+  let restGoldCost = 30;
+  let restReadyAt  = 0;
+  let restTimer    = null;
+
+  // Rest card: disabled while on cooldown or short of gold.
   function updateActionStates(stats){
     const restEl = document.getElementById('action-rest');
-    if (restEl) restEl.classList.toggle('disabled', stats.gold < 30);
+    if (!restEl) return;
+    const costEl = document.getElementById('rest-cost');
+    if (costEl) costEl.textContent = restGoldCost;
+    const cdEl = document.getElementById('rest-cooldown');
+    const left = Math.max(0, restReadyAt - Date.now());
+    if (cdEl) {
+      cdEl.style.display = left > 0 ? 'block' : 'none';
+      cdEl.textContent = left > 0 ? `Rested recently — ready in ${formatMs(left)}` : '';
+    }
+    restEl.classList.toggle('disabled', left > 0 || stats.gold < restGoldCost);
+    if (left > 0 && !restTimer) {
+      restTimer = setInterval(() => {
+        if (playerStats) updateActionStates(playerStats);
+        if (restReadyAt - Date.now() <= 0) { clearInterval(restTimer); restTimer = null; updateActionStates(playerStats); }
+      }, 1000);
+    }
   }
 
   function addLog(text){
@@ -761,11 +784,15 @@
 
       if(!res.ok){
         showToast(data.error);
+        if(action === 'rest' && data.cooldownMs){
+          restReadyAt = Date.now() + data.cooldownMs;
+          updateActionStates(playerStats);
+        }
         return;
       }
 
       if(action === 'rest'){
-        addLog(`You rest at the inn. The straw mattress is rough but the fire is warm. <span class="gain">Health & Energy restored</span>`);
+        addLog(`You rest at the inn. The straw mattress is rough but the fire is warm. <span class="gain">Health restored</span> (−${data.goldCost} gold)`);
       }
 
       if(data.leveledUp){

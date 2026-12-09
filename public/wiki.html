@@ -227,6 +227,7 @@
           <span class="stat-pill">${l.goldMin}–${l.goldMax} GOLD</span>
           <span class="stat-pill">+${l.xpGain} XP</span>
           <span class="stat-pill">${Math.round(l.jailChance*100)}% JAIL (${l.jailMins}m)</span>
+          <span class="stat-pill">${wikiData.mechanics.raidLocationCooldownMinutes ?? 5}m COOLDOWN</span>
         </div>
       </div>`).join('');
     document.getElementById('pane-raids').innerHTML = `
@@ -306,7 +307,7 @@
       </div>
       <div class="mechanic-block">
         <div class="mechanic-title">Rest at the Inn</div>
-        <div class="mechanic-desc">Pay gold at the Inn to fully restore both Health and Energy instantly, bypassing the passive regen wait.</div>
+        <div class="mechanic-desc">Pay ${m.restGoldCost ?? 30} gold at the Inn (${m.restGoldCostCleric ?? 15} for Clerics) to fully restore Health. Rest does not restore Energy — Energy comes only from passive regen and items. You can rest once every ${m.restCooldownMinutes} minutes.</div>
       </div>
       <div class="mechanic-block">
         <div class="mechanic-title">The Stewards’ Gaol & Infirmary</div>

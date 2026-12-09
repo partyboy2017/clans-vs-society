@@ -191,6 +191,9 @@
   let allPlayers = [];
   let isRestricted = false;
   const PVP_MIN_LEVEL = 5;
+  let lastLocations = [];
+  const raidReadyAt = {};   // locationId -> timestamp when its cooldown ends
+  let raidCooldownTimer = null;
 
   function switchTab(tab){
     document.getElementById('pane-npc').style.display = tab==='npc'?'block':'none';
@@ -200,10 +203,39 @@
     if(tab==='players') loadPlayers();
   }
 
+  function raidCooldownLeft(id){
+    return Math.max(0, (raidReadyAt[id] || 0) - Date.now());
+  }
+
+  // Ticks the per-location cooldown labels; re-renders when one runs out.
+  function startRaidCooldownTicker(){
+    if(raidCooldownTimer) return;
+    raidCooldownTimer = setInterval(() => {
+      let anyLeft = false;
+      document.querySelectorAll('.raid-btn[data-location-id]').forEach(btn => {
+        const left = raidCooldownLeft(btn.dataset.locationId);
+        if(btn.dataset.cooling === '1'){
+          if(left > 0){ anyLeft = true; btn.textContent = `Raided recently — ${formatMs(left)}`; }
+          else { btn.dataset.cooling = '0'; renderLocations(lastLocations); }
+        }
+      });
+      if(!anyLeft && !Object.keys(raidReadyAt).some(id => raidCooldownLeft(id) > 0)){
+        clearInterval(raidCooldownTimer); raidCooldownTimer = null;
+      }
+    }, 1000);
+  }
+
   function renderLocations(locations){
+    lastLocations = locations;
     const grid = document.getElementById('locations-grid');
     grid.innerHTML = locations.map(loc => {
-      const disabled = isRestricted || (myStats && myStats.energy < loc.energyCost);
+      const coolLeft = raidCooldownLeft(loc.id);
+      const noEnergy = myStats && myStats.energy < loc.energyCost;
+      const disabled = isRestricted || noEnergy || coolLeft > 0;
+      const label = isRestricted ? 'Unavailable'
+                  : coolLeft > 0 ? `Raided recently — ${formatMs(coolLeft)}`
+                  : noEnergy ? 'Not enough energy'
+                  : 'Raid This Location';
       return `
         <div class="location-card">
           <div class="loc-risk ${loc.risk}">${loc.risk} RISK</div>
@@ -215,11 +247,13 @@
             <span class="reward-pill energy">${loc.energyCost} ENERGY</span>
             <span class="reward-pill risk">${Math.round(loc.jailChance*100)}% JAIL CHANCE</span>
           </div>
-          <button class="raid-btn" ${disabled?'disabled':''} data-location-id="${loc.id}" data-location-name="${loc.name.replace(/"/g,'&quot;')}">
-            ${isRestricted ? 'Unavailable' : disabled ? 'Not enough energy' : 'Raid This Location'}
+          <button class="raid-btn" ${disabled?'disabled':''} data-cooling="${!isRestricted && coolLeft > 0 ? '1' : '0'}" data-location-id="${loc.id}" data-location-name="${loc.name.replace(/"/g,'&quot;')}">
+            ${label}
           </button>
         </div>`;
     }).join('');
+
+    if(locations.some(l => raidCooldownLeft(l.id) > 0)) startRaidCooldownTicker();
 
     grid.querySelectorAll('.raid-btn[data-location-id]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -275,7 +309,14 @@
     let data;
     try {
       data = await apiPost('/api/raid/npc', { locationId });
-    } catch(e){ showToast(e.message); return; }
+    } catch(e){
+      showToast(e.message);
+      if(e.data && e.data.cooldownMs){
+        raidReadyAt[locationId] = Date.now() + e.data.cooldownMs;
+        renderLocations(lastLocations);
+      }
+      return;
+    }
 
     if(data.won){
       addLog(`You raided <span class="gain">${locationName}</span> and succeeded. <span class="gold-gain">+${data.goldGain} gold</span> <span class="gain">+${data.xpGain} XP</span>`);
@@ -350,6 +391,9 @@
       loadStatus // re-fetch once a timer expires
     );
 
+    (data.locations || []).forEach(l => {
+      raidReadyAt[l.id] = l.cooldownMs > 0 ? Date.now() + l.cooldownMs : 0;
+    });
     renderLocations(data.locations);
   }
 

@@ -184,8 +184,9 @@ const schemas = {
     zoneId: z.string().min(1, 'zoneId is required'),
   }),
   monstersTurn: z.object({
-    action: z.enum(['attack', 'defend', 'flee'], { message: 'Invalid action' }),
-  }),
+    action:   z.enum(['attack', 'defend', 'flee', 'skill'], { message: 'Invalid action' }),
+    skillKey: z.string().trim().min(1).max(40).optional(),
+  }).refine(b => b.action !== 'skill' || !!b.skillKey, { message: 'skillKey is required', path: ['skillKey'] }),
 };
 
 // ─── Skill trees ──────────────────────────────────────────────────────────────
@@ -382,7 +383,7 @@ const SKILL_TREES = {
       cost:     4,
       requires: 'BARD_1',
       type:     'active',
-      desc:     'Sing a song so compelling the crowd empties their pockets. Guaranteed charm bonus gold. Costs 10 energy.',
+      desc:     '[LORE PENDING R-003] Once per fight: if you win, +25–50 bonus gold. Costs 10 energy.',
     },
     {
       key:      'BARD_3',
@@ -409,6 +410,27 @@ const REST_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
 
 // Minimum gap between raids on the *same* NPC location.
 const RAID_LOCATION_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes per location
+
+// ─── Active skills as combat actions (D-002) ─────────────────────────────────
+// Each active skill can be used once per monster fight. It spends the player's
+// energy, applies its effect, then the monster takes its normal turn.
+// Numbers come from the skill descriptions / the old /api/action/skill route.
+//   energy   — energy spent (flat, as stated in the skill's desc)
+//   damage   — flat damage to the monster (ignores monster defense)
+//   damageMin/damageMax — random flat damage range
+//   heal     — HP restored to the player (capped at maxHealth)
+//   stun     — monster skips its retaliation this turn
+//   killGoldMult — gold reward multiplier if this skill lands the killing blow
+//   winBonusGoldMin/Max — extra gold added if the fight is won
+const COMBAT_SKILLS = {
+  WARRIOR_2:     { energy: 15, damage: 15, stun: true },          // Shield Bash
+  RANGER_2:      { energy: 18, damage: 25 },                      // Ambush
+  MAGICIAN_2:    { energy: 12, damage: 35 },                      // Fireball
+  NECROMANCER_2: { energy: 20, heal: 25 },                        // Soul Drain
+  SHADOWBLADE_2: { energy: 15, damageMin: 20, damageMax: 49, killGoldMult: 2 }, // Backstab
+  CLERIC_2:      { energy: 20, heal: 40 },                        // Holy Light
+  BARD_2:        { energy: 10, winBonusGoldMin: 25, winBonusGoldMax: 50 },      // Ballad of Greed
+};
 
 // ─── Helper: find a skill definition by its key across all trees ──────────────
 function getSkillByKey(key) {
@@ -1246,89 +1268,12 @@ app.post('/api/skills/unlock', validate(schemas.skillKey), async (req, res) => {
   }
 });
 
-// POST /api/action/skill — fire an active skill
-app.post('/api/action/skill', validate(schemas.skillKey), blockIfDetained, async (req, res) => {
-  if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
-
-  const { skillKey } = req.body;
-  const skill = getSkillByKey(skillKey);
-  if (!skill || skill.type !== 'active')
-    return res.status(400).json({ error: 'Invalid active skill' });
-
-  // Must own it
-  const owned = await hasSkill(req.user.id, skillKey);
-  if (!owned) return res.status(403).json({ error: 'Skill not unlocked' });
-
-  const stats = await prisma.stats.findUnique({ where: { userId: req.user.id } });
-
-  // Helper: atomically deduct energy, returns false if insufficient.
-  async function deductEnergy(cost) {
-    await regenEnergy(req.user.id);
-    const r = await prisma.stats.updateMany({
-      where: { userId: req.user.id, energy: { gte: cost } },
-      data:  { energy: { decrement: cost } },
-    });
-    return r.count > 0;
-  }
-
-  switch (skillKey) {
-    case 'WARRIOR_2': { // Shield Bash — 15 energy, 15 dmg placeholder
-      if (!await deductEnergy(15)) return res.status(400).json({ error: 'Not enough energy' });
-      return res.json({ ok: true, message: 'Shield Bash connects — 15 damage dealt!', energyCost: 15 });
-    }
-
-    case 'RANGER_2': { // Ambush — 18 energy, 25 dmg
-      if (!await deductEnergy(18)) return res.status(400).json({ error: 'Not enough energy' });
-      return res.json({ ok: true, message: 'You strike from the shadows — 25 damage!', energyCost: 18 });
-    }
-
-    case 'MAGICIAN_2': { // Fireball — 12 energy, 35 dmg
-      if (!await deductEnergy(12)) return res.status(400).json({ error: 'Not enough energy' });
-      return res.json({ ok: true, message: 'Fireball erupts — 35 damage!', energyCost: 12 });
-    }
-
-    case 'NECROMANCER_2': { // Soul Drain — 20 energy, heal 25 HP
-      if (!await deductEnergy(20)) return res.status(400).json({ error: 'Not enough energy' });
-      // Read fresh health after energy is safely deducted, then cap heal at maxHealth.
-      const fresh      = await prisma.stats.findUnique({ where: { userId: req.user.id } });
-      const newHp      = Math.min(fresh.health + 25, fresh.maxHealth);
-      const healAmount = newHp - fresh.health;
-      await prisma.stats.update({ where: { userId: req.user.id }, data: { health: newHp } });
-      return res.json({ ok: true, message: `Soul Drain — you absorb ${healAmount} HP.`, energyCost: 20, healAmount });
-    }
-
-    case 'SHADOWBLADE_2': { // Backstab — 15 energy, bonus gold
-      if (!await deductEnergy(15)) return res.status(400).json({ error: 'Not enough energy' });
-      const bonusGold = Math.floor(Math.random() * 30) + 20;
-      await prisma.stats.update({
-        where: { userId: req.user.id },
-        data:  { gold: { increment: bonusGold } },
-      });
-      return res.json({ ok: true, message: `Backstab lands true — ${bonusGold} gold looted!`, energyCost: 15, goldGain: bonusGold });
-    }
-
-    case 'CLERIC_2': { // Holy Light — 20 energy, heal 40 HP
-      if (!await deductEnergy(20)) return res.status(400).json({ error: 'Not enough energy' });
-      const fresh      = await prisma.stats.findUnique({ where: { userId: req.user.id } });
-      const newHp      = Math.min(fresh.health + 40, fresh.maxHealth);
-      const healAmount = newHp - fresh.health;
-      await prisma.stats.update({ where: { userId: req.user.id }, data: { health: newHp } });
-      return res.json({ ok: true, message: `Holy Light heals you for ${healAmount} HP.`, energyCost: 20, healAmount });
-    }
-
-    case 'BARD_2': { // Ballad of Greed — 10 energy, 25–50 gold
-      if (!await deductEnergy(10)) return res.status(400).json({ error: 'Not enough energy' });
-      const charmGold = Math.floor(Math.random() * 26) + 25;
-      await prisma.stats.update({
-        where: { userId: req.user.id },
-        data:  { gold: { increment: charmGold } },
-      });
-      return res.json({ ok: true, message: `The crowd weeps and pays — ${charmGold} gold collected!`, energyCost: 10, goldGain: charmGold });
-    }
-
-    default:
-      return res.status(400).json({ error: 'No action defined for this skill' });
-  }
+// POST /api/action/skill — retired (D-002). Active skills are now combat
+// actions inside monster fights (POST /api/monsters/turn with action 'skill').
+// The old route paid out free gold (Backstab, Ballad of Greed) and dealt damage
+// to nothing, so it is gone for good.
+app.post('/api/action/skill', (req, res) => {
+  res.status(410).json({ error: 'Skills are used in combat now. Start a fight on the Monsters page.' });
 });
 
 // ─── API: level-up helper ─────────────────────────────────────────────────────
@@ -3277,10 +3222,26 @@ app.get('/api/monsters/zones', async (req, res) => {
   }) });
 });
 
+// The player's unlocked active skills, as combat actions for the Monsters page.
+async function combatSkillsFor(user) {
+  const tree = SKILL_TREES[user.characterClass] || [];
+  const owned = await prisma.userSkill.findMany({ where: { userId: user.id }, select: { skillKey: true } });
+  const ownedKeys = new Set(owned.map(o => o.skillKey));
+  return tree
+    .filter(sk => sk.type === 'active' && COMBAT_SKILLS[sk.key] && ownedKeys.has(sk.key))
+    .map(sk => ({ key: sk.key, name: sk.name, energyCost: COMBAT_SKILLS[sk.key].energy }));
+}
+
 app.get('/api/monsters/session', async (req, res) => {
   if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
-  const session = await prisma.combatSession.findUnique({ where: { userId: req.user.id } });
-  res.json({ session });
+  try {
+    const session = await prisma.combatSession.findUnique({ where: { userId: req.user.id } });
+    const skills  = await combatSkillsFor(req.user);
+    res.json({ session, skills });
+  } catch (e) {
+    logError('/api/monsters/session error:', e);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
 });
 
 app.post('/api/monsters/start', validate(schemas.monstersStart), async (req, res) => {
@@ -3346,7 +3307,22 @@ app.post('/api/monsters/start', validate(schemas.monstersStart), async (req, res
 
 app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) => {
   if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
-  const { action } = req.body;
+  const { action, skillKey } = req.body;
+
+  // Combat skill: must be a real active skill of the player's class that they own.
+  let skill = null, skillFx = null;
+  if (action === 'skill') {
+    skill   = getSkillByKey(skillKey);
+    skillFx = COMBAT_SKILLS[skillKey];
+    const inClassTree = (SKILL_TREES[req.user.characterClass] || []).some(sk => sk.key === skillKey);
+    if (!skill || skill.type !== 'active' || !skillFx || !inClassTree) {
+      return res.status(400).json({ error: 'Invalid combat skill' });
+    }
+    if (!await hasSkill(req.user.id, skillKey)) return res.status(403).json({ error: 'Skill not unlocked' });
+  }
+
+  // Apply energy regen and clear expired jail/hospital timers before locking.
+  try { await checkStatus(req.user.id); } catch (e) { logError('/api/monsters/turn status refresh failed', e); }
 
   try {
     const result = await prisma.$transaction(async (tx) => {
@@ -3365,31 +3341,84 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       if (!session) throw { code: 'NO_SESSION' };
 
       if (action === 'flee') {
+        // Fleeing stays allowed while detained so a player isn't stuck in a fight.
         await tx.combatSession.delete({ where: { userId: req.user.id } });
         return { fled: true };
       }
 
+      // Audit B12: no fighting from the Gaol or the Infirmary.
+      if (stats.inJail)     throw { code: 'JAILED' };
+      if (stats.inHospital) throw { code: 'HOSPITAL' };
+
       const log = [];
       let monsterHealth = session.monsterHealth;
       let playerHealth   = stats.health;
+      let usedSkills     = Array.isArray(session.usedSkills) ? session.usedSkills : [];
+      let monsterStunned = false;
+      let skillKilled    = false;
+      let energySpent    = 0;
 
       // Player's turn
       if (action === 'attack') {
         const dmg = Math.max(1, stats.strength + Math.floor(Math.random() * 10) - session.monsterDefense);
         monsterHealth = Math.max(0, monsterHealth - dmg);
         log.push({ actor: 'player', action: 'attack', amount: dmg });
+      } else if (action === 'skill') {
+        if (usedSkills.includes(skillKey)) throw { code: 'SKILL_USED' };
+        if (stats.energy < skillFx.energy) throw { code: 'NO_ENERGY' };
+
+        // Stats row is locked, so a plain decrement can't overspend.
+        await tx.stats.update({
+          where: { userId: req.user.id },
+          data:  { energy: { decrement: skillFx.energy } },
+        });
+        energySpent = skillFx.energy;
+        usedSkills  = [...usedSkills, skillKey];
+
+        const entry = { actor: 'player', action: 'skill', skillKey, skillName: skill.name, energyCost: skillFx.energy, amount: 0, heal: 0 };
+        let dmg = 0;
+        if (skillFx.damage)    dmg = skillFx.damage;
+        if (skillFx.damageMax) dmg = skillFx.damageMin + Math.floor(Math.random() * (skillFx.damageMax - skillFx.damageMin + 1));
+        if (dmg > 0) {
+          monsterHealth = Math.max(0, monsterHealth - dmg);
+          entry.amount  = dmg;
+          if (monsterHealth <= 0) skillKilled = true;
+        }
+        if (skillFx.heal) {
+          const healed = Math.min(playerHealth + skillFx.heal, stats.maxHealth);
+          entry.heal   = healed - playerHealth;
+          playerHealth = healed;
+        }
+        if (skillFx.stun) { monsterStunned = true; entry.stun = true; }
+        log.push(entry);
       } else {
         log.push({ actor: 'player', action: 'defend', amount: 0 });
       }
 
       // Check for victory before the monster retaliates
       if (monsterHealth <= 0) {
-        const goldReward = 10 + session.monsterLevel * 4 + Math.floor(Math.random() * 10);
-        const xpReward   = 8 + session.monsterLevel * 3;
+        let goldReward = 10 + session.monsterLevel * 4 + Math.floor(Math.random() * 10);
+        const xpReward = 8 + session.monsterLevel * 3;
+
+        // Skill gold effects (only ever on a won fight).
+        const skillBonuses = [];
+        if (skillKilled && skillFx.killGoldMult) {
+          const extra = goldReward * (skillFx.killGoldMult - 1);
+          goldReward += extra;
+          skillBonuses.push({ skillKey, skillName: skill.name, gold: extra });
+        }
+        for (const k of usedSkills) {
+          const fx = COMBAT_SKILLS[k];
+          if (fx && fx.winBonusGoldMax) {
+            const extra = fx.winBonusGoldMin + Math.floor(Math.random() * (fx.winBonusGoldMax - fx.winBonusGoldMin + 1));
+            goldReward += extra;
+            skillBonuses.push({ skillKey: k, skillName: getSkillByKey(k)?.name || k, gold: extra });
+          }
+        }
 
         await tx.stats.update({
           where: { userId: req.user.id },
-          data: { gold: { increment: goldReward }, xp: { increment: xpReward } },
+          data: { gold: { increment: goldReward }, xp: { increment: xpReward }, health: playerHealth },
         });
 
         // Roll loot drops, if this monster has a loot table.
@@ -3413,14 +3442,18 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
 
         await tx.combatSession.delete({ where: { userId: req.user.id } });
 
-        return { won: true, log, goldReward, xpReward, drops, monsterName: session.monsterName };
+        return { won: true, log, goldReward, xpReward, drops, skillBonuses, energySpent, monsterName: session.monsterName };
       }
 
-      // Monster's turn
-      let monsterDmg = Math.max(1, session.monsterAttack + Math.floor(Math.random() * 6) - stats.defense);
-      if (action === 'defend') monsterDmg = Math.ceil(monsterDmg / 2);
-      playerHealth = Math.max(0, playerHealth - monsterDmg);
-      log.push({ actor: 'monster', action: 'attack', amount: monsterDmg });
+      // Monster's turn (skipped if stunned by Shield Bash)
+      if (monsterStunned) {
+        log.push({ actor: 'monster', action: 'stunned', amount: 0 });
+      } else {
+        let monsterDmg = Math.max(1, session.monsterAttack + Math.floor(Math.random() * 6) - stats.defense);
+        if (action === 'defend') monsterDmg = Math.ceil(monsterDmg / 2);
+        playerHealth = Math.max(0, playerHealth - monsterDmg);
+        log.push({ actor: 'monster', action: 'attack', amount: monsterDmg });
+      }
 
       // Defeat check
       if (playerHealth <= COMBAT_DEFEAT_HEALTH) {
@@ -3435,22 +3468,25 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
         });
         await tx.combatSession.delete({ where: { userId: req.user.id } });
 
-        return { lost: true, log, hospitalMins, monsterName: session.monsterName };
+        return { lost: true, log, hospitalMins, energySpent, monsterName: session.monsterName };
       }
 
       // Fight continues — persist both updated health values
       await tx.stats.update({ where: { userId: req.user.id }, data: { health: playerHealth } });
       const updatedSession = await tx.combatSession.update({
         where: { userId: req.user.id },
-        data: { monsterHealth, turnCount: { increment: 1 } },
+        data: { monsterHealth, usedSkills, turnCount: { increment: 1 } },
       });
 
-      return { ongoing: true, log, session: updatedSession, playerHealth };
+      return { ongoing: true, log, session: updatedSession, playerHealth, energySpent };
     });
 
     if (result.won) {
       const levelUp = await checkLevelUp(req.user.id);
       let msg = `Defeated ${result.monsterName} — ${result.goldReward} gold, +${result.xpReward} XP.`;
+      if (result.skillBonuses && result.skillBonuses.length) {
+        msg += ` (Skill bonus: ${result.skillBonuses.map(b => `${b.skillName} +${b.gold} gold`).join(', ')}.)`;
+      }
       if (result.drops && result.drops.length) {
         msg += ` Found: ${result.drops.map(d => `${d.qty}x ${d.name}`).join(', ')}.`;
       }
@@ -3467,6 +3503,11 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
 
   } catch (e) {
     if (e && e.code === 'NO_SESSION') return res.status(400).json({ error: 'No fight in progress' });
+    if (e && e.code === 'NO_STATS')   return res.status(400).json({ error: 'Finish creating your character first.' });
+    if (e && e.code === 'JAILED')     return res.status(400).json({ error: 'You are held in the Stewards’ Gaol', detained: true });
+    if (e && e.code === 'HOSPITAL')   return res.status(400).json({ error: 'You are in the Infirmary', detained: true });
+    if (e && e.code === 'SKILL_USED') return res.status(400).json({ error: 'You have already used that skill this fight' });
+    if (e && e.code === 'NO_ENERGY')  return res.status(400).json({ error: 'Not enough energy' });
     logError('/api/monsters/turn error:', e);
     res.status(500).json({ error: 'Something went wrong' });
   }

@@ -256,6 +256,7 @@ model CombatSession {
   monsterDefense   Int
 
   turnCount        Int      @default(0)
+  usedSkills       String[] @default([]) // active skill keys already used this fight
   createdAt        DateTime @default(now())
 }
 

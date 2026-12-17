@@ -57,14 +57,26 @@ jobs:
             -not -path "./node_modules/*" \
             -print0 | xargs -0 -n1 node --check
 
-      # Catches a schema.prisma that doesn't actually match reality — the
-      # exact class of bug behind the Stats/Item column drift and the
-      # missing CombatSession table we hit earlier in this project.
       - name: Validate Prisma schema
         run: npx prisma validate
 
-      - name: Apply schema to a clean database
-        run: npx prisma db push --accept-data-loss
+      # Build the clean database from prisma/migrations with the same command
+      # Railway runs on deploy. (This used to be `prisma db push`, which builds
+      # straight from schema.prisma and so hid migrations that were missing or
+      # broken — see docs/DB-BASELINE.md.)
+      - name: Build a clean database from the migrations
+        run: npx prisma migrate deploy
+
+      # Fails if the database the migrations built is not exactly what
+      # schema.prisma describes, i.e. someone changed schema.prisma without
+      # adding a migration. Fix: add a migration in prisma/migrations
+      # (`npx prisma migrate dev --name <what-changed>` against a local DB).
+      - name: Check migrations match schema.prisma (no drift)
+        run: >-
+          npx prisma migrate diff
+          --from-url "$DATABASE_URL"
+          --to-schema-datamodel prisma/schema.prisma
+          --exit-code
 
       - name: Generate Prisma Client
         run: npx prisma generate

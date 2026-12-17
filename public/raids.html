@@ -290,6 +290,7 @@
     note.innerHTML = tooLow ? `<strong>Reach level ${PVP_MIN_LEVEL} to attack other lords.</strong> Until then you're also safe from their attacks. You are level ${myLevel}.` : '';
     body.innerHTML = players.map(p => {
       const protectedTarget = (p.stats?.level ?? 0) < PVP_MIN_LEVEL;
+      const inInfirmary     = !!p.stats?.inInfirmary;
       return `
       <tr>
         <td><div class="target-name">${p.characterName||'Unknown'}</div></td>
@@ -300,6 +301,8 @@
         <td>
           ${protectedTarget
             ? `<span class="protected-tag" title="Lords under level ${PVP_MIN_LEVEL} can't be attacked">PROTECTED</span>`
+            : inInfirmary
+            ? `<span class="protected-tag" title="Lords in the Infirmary can't be attacked">IN INFIRMARY</span>`
             : `<button class="attack-btn" ${isRestricted || tooLow ? 'disabled' : ''} ${tooLow ? `title="Reach level ${PVP_MIN_LEVEL} to attack"` : ''} onclick="attackPlayer(${p.id}, '${p.characterName}')">
             Attack
           </button>`}
@@ -340,10 +343,16 @@
         { label: 'SENTENCE',  value: `${data.jailMins} minutes`, cls: 'neg' },
         { label: 'XP GAINED', value: `+${data.xpGain}`,         cls: 'pos' },
       ]);
+    } else if(data.hospitalMins > 0){
+      addLog(`You raided <span class="loss">${locationName}</span> and were repelled. <span class="loss">Sent to the Infirmary for ${data.hospitalMins} minutes.</span>`);
+      showModal('⚕', 'Repelled!', `You attacked ${locationName} but were driven back and badly wounded.`, [
+        { label: 'RESULT',    value: `Infirmary, ${data.hospitalMins} minutes`, cls: 'neg' },
+        { label: 'XP GAINED', value: `+${data.xpGain}`,  cls: 'pos' },
+      ]);
     } else {
       addLog(`You raided <span class="loss">${locationName}</span> and were repelled. You escaped but were injured.`);
       showModal('⚕', 'Repelled!', `You attacked ${locationName} but were driven back and injured.`, [
-        { label: 'RESULT',    value: 'Sent to the Infirmary', cls: 'neg' },
+        { label: 'RESULT',    value: data.hpLost > 0 ? `Escaped, −${data.hpLost} HP` : 'Escaped', cls: 'neg' },
         { label: 'XP GAINED', value: `+${data.xpGain}`,  cls: 'pos' },
       ]);
     }
@@ -360,7 +369,11 @@
     let data;
     try {
       data = await apiPost('/api/raid/player', { targetId });
-    } catch(e){ showToast(e.message); return; }
+    } catch(e){
+      showToast(e.message);
+      if(e.data && e.data.targetInInfirmary) await loadPlayers();
+      return;
+    }
 
     noteManaSurge(data);
     if(data.won){
@@ -368,12 +381,14 @@
       showModal('⚔', 'Victory!', `You defeated ${targetName} in combat.`, [
         { label: 'GOLD STOLEN', value: `+${data.goldStolen} g`, cls: 'pos' },
         { label: 'XP GAINED',   value: `+${data.xpGain}`,      cls: 'pos' },
-        { label: 'TARGET',      value: data.defenderHospitalized ? 'Sent to the Infirmary' : 'Injured', cls: 'neg' },
+        { label: 'TARGET',      value: data.defenderHospitalized ? `Infirmary, ${data.defenderHospitalMins} minutes` : 'Injured', cls: 'neg' },
       ]);
     } else {
-      addLog(`You attacked <span class="loss">${targetName}</span> and lost. You were sent to the Infirmary.`);
-      showModal('⚕', 'Defeated!', `${targetName} repelled your attack and you were badly wounded.`, [
-        { label: 'RESULT',    value: 'Sent to the Infirmary', cls: 'neg' },
+      addLog(data.attackerHospitalized
+        ? `You attacked <span class="loss">${targetName}</span> and lost. <span class="loss">Sent to the Infirmary for ${data.attackerHospitalMins} minutes.</span>`
+        : `You attacked <span class="loss">${targetName}</span> and lost. You escaped injured.`);
+      showModal('⚕', 'Defeated!', `${targetName} repelled your attack and you were ${data.attackerHospitalized ? 'badly wounded' : 'injured'}.`, [
+        { label: 'RESULT',    value: data.attackerHospitalized ? `Infirmary, ${data.attackerHospitalMins} minutes` : 'Escaped injured', cls: 'neg' },
         { label: 'XP GAINED', value: `+${data.xpGain}`,  cls: 'pos' },
       ]);
     }

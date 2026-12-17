@@ -1428,12 +1428,19 @@ app.get('/api/players', async (req, res) => {
       id: true,
       characterName: true,
       createdAt: true,
-      stats: { select: { level: true, strength: true, defense: true, gold: true } },
+      stats: { select: { level: true, strength: true, defense: true, gold: true, inHospital: true, hospitalUntil: true } },
       houseMember: { select: { rank: true, house: { select: { name: true } } } }
     },
     orderBy: { stats: { level: 'desc' } }
   });
-  res.json(players);
+  // Lords in the Infirmary can't be attacked (D-004): expose an inInfirmary
+  // flag (expired timers count as released) and drop the raw columns.
+  const now = Date.now();
+  res.json(players.map(p => {
+    if (!p.stats) return p;
+    const { inHospital, hospitalUntil, ...rest } = p.stats;
+    return { ...p, stats: { ...rest, inInfirmary: inInfirmaryNow({ inHospital, hospitalUntil }, now) } };
+  }));
 });
 
 // ─── HOUSE ────────────────────────────────────────────────────────────────────
@@ -2355,6 +2362,7 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
 
       let jailMins     = 0;
       let hospitalMins = 0;
+      let hpLost       = 0;
 
       if (won) {
         outcomeData.gold = { increment: goldGain };
@@ -2365,10 +2373,13 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
           outcomeData.inJail    = true;
           outcomeData.jailUntil = new Date(Date.now() + jailMins * 60 * 1000);
         } else {
-          hospitalMins = infirmaryMinutes(Math.ceil(location.jailMins / 2), req.user.characterClass);
+          // Only an admitted lord has an Infirmary stay; otherwise hospitalMins
+          // stays 0 and the result/log say "injured", not "sent to the Infirmary".
           const newHealth = Math.max(1, stats.health - Math.floor(stats.maxHealth * 0.3));
+          hpLost = stats.health - newHealth;
           outcomeData.health = newHealth;
           if (newHealth <= 10) {
+            hospitalMins = infirmaryMinutes(Math.ceil(location.jailMins / 2), req.user.characterClass);
             outcomeData.inHospital    = true;
             outcomeData.hospitalUntil = new Date(Date.now() + hospitalMins * 60 * 1000);
             outcomeData.health        = 1;
@@ -2377,7 +2388,7 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
       }
 
       await tx.stats.update({ where: { userId: req.user.id }, data: outcomeData });
-      return { won, goldGain, xpGain, jailMins, hospitalMins,
+      return { won, goldGain, xpGain, jailMins, hospitalMins, hpLost,
                energySpent: energy.spent, energyCost: energy.cost, manaSurge: energy.manaSurge };
     });
 
@@ -2390,7 +2401,7 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
     } else if (result.hospitalMins > 0) {
       logActivity(req.user.id, 'raid', `Lost the raid at ${location.name} — sent to the Infirmary for ${result.hospitalMins}m.`);
     } else {
-      logActivity(req.user.id, 'raid', `Lost the raid at ${location.name}.`);
+      logActivity(req.user.id, 'raid', `Lost the raid at ${location.name} — escaped injured${result.hpLost > 0 ? ` (−${result.hpLost} HP)` : ''}.`);
     }
 
     res.json({ ...result, location: location.name, ...levelUp });
@@ -2415,6 +2426,37 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
 
 // Lords below this level can't attack other players, and can't be attacked.
 const PVP_MIN_LEVEL = 5;
+
+// ─── PvP Infirmary rules (D-004, D-014) ───────────────────────────────────────
+// A lord in the Infirmary cannot be attacked by other lords. There is no
+// protection after release, no per-target cooldown and no location rule.
+// Stay lengths, before the Necromancer cut (infirmaryMinutes):
+//   Robbed lord (defender): 15 min + 1 min per 2 of the victim's levels
+//                           (floor(level / 2)), at most 45 min.
+//   Losing attacker:        10 min.
+// Monster defeats and NPC raid losses use their own times (unchanged).
+const PVP_DEFENDER_INFIRMARY_BASE_MINS = 15;
+const PVP_DEFENDER_INFIRMARY_LEVELS_PER_MIN = 2;
+const PVP_DEFENDER_INFIRMARY_MAX_MINS = 45;
+const PVP_ATTACKER_INFIRMARY_MINS = 10;
+
+function pvpDefenderInfirmaryMinutes(level, characterClass) {
+  const base = PVP_DEFENDER_INFIRMARY_BASE_MINS + Math.floor((level || 0) / PVP_DEFENDER_INFIRMARY_LEVELS_PER_MIN);
+  return infirmaryMinutes(Math.min(PVP_DEFENDER_INFIRMARY_MAX_MINS, base), characterClass);
+}
+
+function pvpAttackerInfirmaryMinutes(characterClass) {
+  return infirmaryMinutes(PVP_ATTACKER_INFIRMARY_MINS, characterClass);
+}
+
+// True while a Stats row is in the Infirmary and its timer has not run out.
+// A timer that has passed counts as released even if checkStatus has not
+// cleared the flag yet.
+function inInfirmaryNow(stats, now = Date.now()) {
+  if (!stats || !stats.inHospital) return false;
+  if (!stats.hospitalUntil) return true;
+  return new Date(stats.hospitalUntil).getTime() > now;
+}
 
 app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
   if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
@@ -2460,6 +2502,7 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
       if (defenderStats.travelDestination) throw { code: 'TARGET_TRAVELING' };
       if (attackerStats.level < PVP_MIN_LEVEL) throw { code: 'LOW_LEVEL' };
       if (defenderStats.level < PVP_MIN_LEVEL) throw { code: 'TARGET_PROTECTED' };
+      if (inInfirmaryNow(defenderStats)) throw { code: 'TARGET_IN_INFIRMARY' };
       if (attackerStats.energy < energy.cost) throw { code: 'NO_ENERGY' };
 
       // Combat
@@ -2478,14 +2521,17 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
 
       const defenderUpdate = {};
       let defenderHospitalized = false;
+      let defenderHospitalMins = 0;
+      let attackerHospitalMins = 0;
 
       if (won) {
         defenderUpdate.gold = { decrement: goldStolen };
         const newHealth = Math.max(1, defenderStats.health - Math.floor(defenderStats.maxHealth * 0.25));
         defenderUpdate.health = newHealth;
         if (newHealth <= 10) {
+          defenderHospitalMins         = pvpDefenderInfirmaryMinutes(defenderStats.level, target.characterClass);
           defenderUpdate.inHospital    = true;
-          defenderUpdate.hospitalUntil = new Date(Date.now() + infirmaryMinutes(10, target.characterClass) * 60 * 1000);
+          defenderUpdate.hospitalUntil = new Date(Date.now() + defenderHospitalMins * 60 * 1000);
           defenderUpdate.health        = 1;
           defenderHospitalized         = true;
         }
@@ -2494,8 +2540,9 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
         const newHealth = Math.max(1, attackerStats.health - Math.floor(attackerStats.maxHealth * 0.2));
         attackerUpdate.health = newHealth;
         if (newHealth <= 10) {
+          attackerHospitalMins         = pvpAttackerInfirmaryMinutes(req.user.characterClass);
           attackerUpdate.inHospital    = true;
-          attackerUpdate.hospitalUntil = new Date(Date.now() + infirmaryMinutes(8, req.user.characterClass) * 60 * 1000);
+          attackerUpdate.hospitalUntil = new Date(Date.now() + attackerHospitalMins * 60 * 1000);
           attackerUpdate.health        = 1;
         }
       }
@@ -2505,7 +2552,8 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
         await tx.stats.update({ where: { userId: targetId }, data: defenderUpdate });
       }
 
-      return { won, goldStolen, xpGain, defenderHospitalized,
+      return { won, goldStolen, xpGain, defenderHospitalized, defenderHospitalMins,
+               attackerHospitalized: attackerHospitalMins > 0, attackerHospitalMins,
                energySpent: energy.spent, energyCost: energy.cost, manaSurge: energy.manaSurge };
     });
 
@@ -2513,9 +2561,9 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
 
     if (result.won) {
       logActivity(req.user.id, 'raid', `Attacked ${target.characterName} and won — stole ${result.goldStolen} gold, +${result.xpGain} XP.`);
-      logActivity(targetId, 'raid', `Was attacked by ${req.user.characterName} and lost ${result.goldStolen} gold.${result.defenderHospitalized ? ' Sent to the Infirmary.' : ''}`);
+      logActivity(targetId, 'raid', `Was attacked by ${req.user.characterName} and lost ${result.goldStolen} gold.${result.defenderHospitalized ? ` Sent to the Infirmary for ${result.defenderHospitalMins}m.` : ''}`);
     } else {
-      logActivity(req.user.id, 'raid', `Attacked ${target.characterName} and lost, +${result.xpGain} XP.`);
+      logActivity(req.user.id, 'raid', `Attacked ${target.characterName} and lost, +${result.xpGain} XP.${result.attackerHospitalized ? ` Sent to the Infirmary for ${result.attackerHospitalMins}m.` : ''}`);
       logActivity(targetId, 'raid', `Successfully defended against an attack from ${req.user.characterName}.`);
     }
 
@@ -2531,6 +2579,7 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
     if (e && e.code === 'TRAVELING') return res.status(400).json({ error: 'You are on the road. Finish or turn back from your journey first.' });
     if (e && e.code === 'TARGET_TRAVELING') return res.status(400).json({ error: 'That lord is on the road and out of reach' });
     if (e && e.code === 'LOW_LEVEL') return res.status(400).json({ error: `You must reach level ${PVP_MIN_LEVEL} before you can attack other lords`, minLevel: PVP_MIN_LEVEL });
+    if (e && e.code === 'TARGET_IN_INFIRMARY') return res.status(400).json({ error: `${target.characterName} lies in the Infirmary. Even you have limits, lord.`, targetInInfirmary: true });
     if (e && e.code === 'TARGET_PROTECTED') return res.status(400).json({ error: `That lord is under level ${PVP_MIN_LEVEL} and protected from attack`, minLevel: PVP_MIN_LEVEL });
     if (e && e.code === 'NO_ENERGY') return res.status(400).json({ error: `Not enough energy — attacks cost ${energy.cost} energy` });
     logError('/api/raid/player error:', e);
@@ -3340,6 +3389,12 @@ app.get('/api/wiki', async (req, res) => {
       restGoldCostCleric: 15,
       raidLocationCooldownMinutes: RAID_LOCATION_COOLDOWN_MS / 60000,
       pvpEnergyCost: PVP_ENERGY_COST,
+      pvpInfirmary: {
+        defenderBaseMins:       PVP_DEFENDER_INFIRMARY_BASE_MINS,
+        defenderLevelsPerMin:   PVP_DEFENDER_INFIRMARY_LEVELS_PER_MIN,
+        defenderMaxMins:        PVP_DEFENDER_INFIRMARY_MAX_MINS,
+        attackerMins:           PVP_ATTACKER_INFIRMARY_MINS,
+      },
       classPerks: {
         energyDiscountPct:        CLASS_ENERGY_DISCOUNT_PCT,
         manaSurgeChancePct:       Math.round(MANA_SURGE_CHANCE * 100),

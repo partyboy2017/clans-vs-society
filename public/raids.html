@@ -192,6 +192,15 @@
   let isRestricted = false;
   const PVP_MIN_LEVEL = 5;
   let lastLocations = [];
+  let pvpEnergyCost = 20;   // class-adjusted by /api/raid/status
+
+  // Mana Surge (Magician skill) waived this action's energy.
+  function noteManaSurge(data){
+    if(data && data.manaSurge){
+      addLog(`<span class="gain">Mana Surge — no energy spent.</span>`);
+      showToast('Mana Surge — no energy spent.');
+    }
+  }
   const raidReadyAt = {};   // locationId -> timestamp when its cooldown ends
   let raidCooldownTimer = null;
 
@@ -318,6 +327,7 @@
       return;
     }
 
+    noteManaSurge(data);
     if(data.won){
       addLog(`You raided <span class="gain">${locationName}</span> and succeeded. <span class="gold-gain">+${data.goldGain} gold</span> <span class="gain">+${data.xpGain} XP</span>`);
       showModal('⚔', 'Raid Successful', `You stormed ${locationName} and emerged victorious.`, [
@@ -346,12 +356,13 @@
   }
 
   async function attackPlayer(targetId, targetName){
-    if(!confirm(`Attack ${targetName}? This costs 20 energy.`)) return;
+    if(!confirm(`Attack ${targetName}? This costs ${pvpEnergyCost} energy.`)) return;
     let data;
     try {
       data = await apiPost('/api/raid/player', { targetId });
     } catch(e){ showToast(e.message); return; }
 
+    noteManaSurge(data);
     if(data.won){
       addLog(`You attacked <span class="gain">${targetName}</span> and won. <span class="gold-gain">+${data.goldStolen} gold stolen.</span> <span class="gain">+${data.xpGain} XP</span>`);
       showModal('⚔', 'Victory!', `You defeated ${targetName} in combat.`, [
@@ -379,6 +390,7 @@
     if(!res.ok){ window.location.href='/'; return; }
     const data = await res.json();
     myStats = data.stats;
+    if(typeof data.pvpEnergyCost === 'number') pvpEnergyCost = data.pvpEnergyCost;
     updateResourceBars(myStats);
 
     isRestricted = data.inJail || data.inHospital;

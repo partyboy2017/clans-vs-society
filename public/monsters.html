@@ -284,6 +284,10 @@
     try {
       const data = await apiPost('/api/monsters/start', { zoneId });
       addLog(`You venture into the <span class="gain">${zoneName}</span> and encounter a <span class="loss">${data.session.monsterName}</span> (Level ${data.session.monsterLevel}).`);
+      if(data.manaSurge){
+        addLog(`<span class="gain">Mana Surge — no energy spent.</span>`);
+        showToast('Mana Surge — no energy spent.');
+      }
       await loadPlayer();
       showCombatView(data.session);
     } catch(e){

@@ -235,7 +235,7 @@
       <div class="card-grid">${rows}</div>
       <div class="section-title">Player Raids</div>
       <div class="card">
-        <div class="card-desc">Attack another lord directly for a chance to steal a portion of their gold. Costs 20 energy. You must be level 5 to attack, and lords under level 5 can't be attacked. Losing sends you to the Infirmary; winning may send your target there instead.</div>
+        <div class="card-desc">Attack another lord directly for a chance to steal a portion of their gold. Costs ${wikiData.mechanics.pvpEnergyCost ?? 20} energy before class discounts. You must be level 5 to attack, and lords under level 5 can't be attacked. Losing sends you to the Infirmary; winning may send your target there instead.</div>
       </div>`;
   }
 
@@ -313,6 +313,10 @@
         <div class="mechanic-title">The Stewards’ Gaol & Infirmary</div>
         <div class="mechanic-desc">Losing an NPC raid can land you in the Stewards’ Gaol (a timed lockout from raiding) depending on the location's jail chance. Losing a fight — whether against a monster, an NPC raid, or another player — can instead send you to the Infirmary if your health drops critically low, also a timed lockout until you recover.</div>
       </div>
+      ${m.classPerks ? `<div class="mechanic-block">
+        <div class="mechanic-title">Class Perks</div>
+        <div class="mechanic-desc">Magicians pay ${m.classPerks.energyDiscountPct.MAGICIAN}% less energy and Bards ${m.classPerks.energyDiscountPct.BARD}% less (rounded down) for training, raids, attacks on other lords and starting a hunt. With Mana Surge, a Magician has a ${m.classPerks.manaSurgeChancePct}% chance that such an action costs no energy at all; the full cost must still be on hand. Combat skills always cost the energy shown on the skill. Bards earn ${m.classPerks.bardXpBonusPct}% more XP from training, raids and monster fights, and Silver Tongue adds another ${m.classPerks.silverTongueXpBonusPct}% (rounded to the nearest point). Necromancers spend ${m.classPerks.necromancerInfirmaryCutPct}% less time in the Infirmary (rounded up).</div>
+      </div>` : ''}
       <div class="mechanic-block">
         <div class="mechanic-title">Leveling & Stat Points</div>
         <div class="mechanic-desc">Earning enough XP levels you up, granting 3 stat points to spend on Strength, Defense, Speed, or Dexterity from the Overview page, plus points to unlock skills from your class's skill tree.</div>

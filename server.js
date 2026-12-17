@@ -308,7 +308,7 @@ const SKILL_TREES = {
       cost:     6,
       requires: 'NECROMANCER_2',
       type:     'passive',
-      desc:     'Once per rest, death is merely an inconvenience. Revive with 30 HP instead of dying.',
+      desc:     '[LORE PENDING R-001] Once per rest, death is merely an inconvenience. Revive with 30 HP instead of dying.',
     },
   ],
 
@@ -336,7 +336,7 @@ const SKILL_TREES = {
       cost:     6,
       requires: 'SHADOWBLADE_2',
       type:     'passive',
-      desc:     'You were never really there. 25% chance to dodge all incoming damage.',
+      desc:     '[LORE PENDING R-001] You were never really there. 25% chance to dodge all incoming damage.',
     },
   ],
 
@@ -1123,18 +1123,73 @@ app.post('/api/choose-class', validate(schemas.chooseClass), async (req, res) =>
 
 // ─── API: actions ─────────────────────────────────────────────────────────────
 
-// Helper: apply class energy cost reduction
-// Also applies Mana Surge (MAGICIAN_3) — 20% chance to waive cost entirely
-async function energyCost(base, characterClass, userId) {
-  // Mana Surge passive: 20% free cast
-  if (characterClass === 'MAGICIAN' && userId) {
-    const surge = await hasSkill(userId, 'MAGICIAN_3');
-    if (surge && Math.random() < 0.2) return 0;
-  }
-  if (characterClass === 'MAGICIAN') return Math.floor(base * 0.75);
-  if (characterClass === 'BARD')     return Math.floor(base * 0.90);
-  return base;
+// ─── Class perks (D-003) ──────────────────────────────────────────────────────
+// Energy discounts apply to every energy spend EXCEPT combat skills, which stay
+// at the flat cost in their description (D-007, default A). Same for Mana Surge.
+//   Magician — CLASSES.MAGICIAN.desc: "Actions cost 25% less energy."
+//   Bard     — 10% off, from the old (never called) energyCost() helper. Not in
+//              the Bard description; see owner question D-014.
+// Rounded down (the old helper's rule), so 15 → 11 for a Magician, 13 for a Bard.
+const CLASS_ENERGY_DISCOUNT_PCT = { MAGICIAN: 25, BARD: 10 };
+const MANA_SURGE_CHANCE = 0.20; // MAGICIAN_3: "20% chance any action costs 0 energy."
+
+// Energy price of a non-combat-skill action for this class (before Mana Surge).
+function classEnergyCost(base, characterClass) {
+  const pct = CLASS_ENERGY_DISCOUNT_PCT[characterClass] || 0;
+  return Math.floor(base * (100 - pct) / 100);
 }
+
+// Rolls Mana Surge for one action. Call only after the player is known to be
+// able to afford the (discounted) cost: a surge refunds the cost, it never lets
+// a lord act with less energy than the action needs.
+async function rollManaSurge(user) {
+  if (!user || user.characterClass !== 'MAGICIAN') return false;
+  if (!await hasSkill(user.id, 'MAGICIAN_3')) return false;
+  return Math.random() < MANA_SURGE_CHANCE;
+}
+
+// Works out what one action charges: { cost } is what the lord must have,
+// { spent } is what is actually taken (0 on a Mana Surge).
+async function actionEnergy(base, user) {
+  const cost  = classEnergyCost(base, user.characterClass);
+  const surge = await rollManaSurge(user);
+  return { cost, spent: surge ? 0 : cost, manaSurge: surge };
+}
+
+// XP perks. Percentages add together, then the total is rounded to the nearest
+// whole point. Applies to XP from training, raids and monster fights (not to
+// XP printed on consumables — owner question D-016).
+//   Bard class  — "Earns bonus XP everywhere". No number in the description:
+//                 DEFAULT 10% chosen here, owner question D-015.
+//   Silver Tongue (BARD_1) — "+10% XP from all actions."
+const BARD_CLASS_XP_BONUS_PCT = 10; // DEFAULT — not stated in the class text (D-015)
+const SILVER_TONGUE_XP_BONUS_PCT = 10;
+
+async function xpBonusPct(user) {
+  if (!user || user.characterClass !== 'BARD') return 0;
+  let pct = BARD_CLASS_XP_BONUS_PCT;
+  if (await hasSkill(user.id, 'BARD_1')) pct += SILVER_TONGUE_XP_BONUS_PCT;
+  return pct;
+}
+
+function applyXpBonus(base, pct) {
+  if (!pct || base <= 0) return base;
+  return Math.round(base * (100 + pct) / 100);
+}
+
+// Necromancer — "Rises from injury faster". No number in the description:
+// DEFAULT 25% shorter Infirmary stays (rounded up, at least 1 minute), owner
+// question D-017.
+const NECROMANCER_INFIRMARY_CUT_PCT = 25; // DEFAULT — not stated in the class text (D-017)
+
+function infirmaryMinutes(mins, characterClass) {
+  if (characterClass !== 'NECROMANCER') return mins;
+  return Math.max(1, Math.ceil(mins * (100 - NECROMANCER_INFIRMARY_CUT_PCT) / 100));
+}
+
+// Base PvP attack cost (raids page). Kept as a constant so the page can show
+// the class-adjusted price.
+const PVP_ENERGY_COST = 20;
 
 // The old one-click training route (/api/action/train) was removed: it had no
 // cooldown and out-gained the Training page (playtest finding E3). All
@@ -1973,13 +2028,18 @@ app.get('/api/training/status', async (req, res) => {
   const stats = await prisma.stats.findUnique({ where: { userId: req.user.id } });
   const now = Date.now();
   const cooldowns = {};
+  const energyCosts = {};
+  const xpGains = {};
+  const xpPct = await xpBonusPct(req.user);
   for (const [stat, cfg] of Object.entries(TRAINING_CONFIG)) {
     const last = stats[cfg.cooldownField];
     const elapsed = last ? now - new Date(last).getTime() : TRAINING_COOLDOWN_MS + 1;
     const remaining = Math.max(0, TRAINING_COOLDOWN_MS - elapsed);
     cooldowns[stat] = { ready: remaining === 0, remainingMs: remaining };
+    energyCosts[stat] = classEnergyCost(cfg.energyCost, req.user.characterClass);
+    xpGains[stat]     = applyXpBonus(cfg.xpGain, xpPct);
   }
-  res.json({ stats, cooldowns });
+  res.json({ stats, cooldowns, energyCosts, xpGains });
 });
 
 app.post('/api/training/train', validate(schemas.trainingTrain), blockIfDetained, async (req, res) => {
@@ -1992,20 +2052,25 @@ app.post('/api/training/train', validate(schemas.trainingTrain), blockIfDetained
   const now    = new Date();
   const cutoff = new Date(now.getTime() - TRAINING_COOLDOWN_MS);
 
+  // Class perks: energy discount / Mana Surge, and Bard XP bonus.
+  const energy = await actionEnergy(cfg.energyCost, req.user);
+  const xpGain = applyXpBonus(cfg.xpGain, await xpBonusPct(req.user));
+
   // Atomically enforce both the energy requirement AND the cooldown in a single
-  // WHERE clause — two concurrent requests can't both slip through.
+  // WHERE clause — two concurrent requests can't both slip through. The lord
+  // must hold the full (discounted) cost even when Mana Surge waives it.
   const deducted = await prisma.stats.updateMany({
     where: {
       userId: req.user.id,
-      energy: { gte: cfg.energyCost },
+      energy: { gte: energy.cost },
       OR: [
         { [cfg.cooldownField]: null },
         { [cfg.cooldownField]: { lte: cutoff } },
       ],
     },
     data: {
-      energy:             { decrement: cfg.energyCost },
-      xp:                 { increment: cfg.xpGain },
+      energy:             { decrement: energy.spent },
+      xp:                 { increment: xpGain },
       [cfg.cooldownField]: now,
     },
   });
@@ -2013,7 +2078,7 @@ app.post('/api/training/train', validate(schemas.trainingTrain), blockIfDetained
   if (deducted.count === 0) {
     // Re-read once to return a specific error message.
     const s = await prisma.stats.findUnique({ where: { userId: req.user.id } });
-    if (s.energy < cfg.energyCost) return res.status(400).json({ error: 'Not enough energy' });
+    if (s.energy < energy.cost) return res.status(400).json({ error: 'Not enough energy' });
     const last      = s[cfg.cooldownField];
     const elapsed   = last ? now - new Date(last).getTime() : TRAINING_COOLDOWN_MS + 1;
     const remaining = Math.ceil((TRAINING_COOLDOWN_MS - elapsed) / 1000);
@@ -2028,8 +2093,13 @@ app.post('/api/training/train', validate(schemas.trainingTrain), blockIfDetained
   });
 
   const levelUp = await checkLevelUp(req.user.id);
-  logActivity(req.user.id, 'training', `Trained ${cfg.statField}: +${gain}, +${cfg.xpGain} XP.`);
-  res.json({ gain, xpGain: cfg.xpGain, newValue: updated[cfg.statField], stat, ...levelUp });
+  logActivity(req.user.id, 'training', `Trained ${cfg.statField}: +${gain}, +${xpGain} XP.${energy.manaSurge ? ' Mana Surge: no energy spent.' : ''}`);
+  res.json({
+    gain, xpGain, newValue: updated[cfg.statField], stat,
+    energySpent: energy.spent, energyCost: energy.cost, manaSurge: energy.manaSurge,
+    energy: updated.energy,
+    ...levelUp,
+  });
 });
 
 // ─── RAIDS ────────────────────────────────────────────────────────────────────
@@ -2221,9 +2291,18 @@ app.get('/api/raid/status', async (req, res) => {
   try {
     const stats = await checkStatus(req.user.id);
     const now = new Date();
+    const xpPct = await xpBonusPct(req.user);
     res.json({
       stats,
-      locations:           NPC_LOCATIONS.map(l => ({ ...l, cooldownMs: raidCooldownLeft(stats, l.id, now.getTime()) })),
+      locations:           NPC_LOCATIONS.map(l => ({
+        ...l,
+        baseXpGain:     l.xpGain,
+        xpGain:         applyXpBonus(l.xpGain, xpPct),
+        baseEnergyCost: l.energyCost,
+        energyCost:     classEnergyCost(l.energyCost, req.user.characterClass),
+        cooldownMs:     raidCooldownLeft(stats, l.id, now.getTime()),
+      })),
+      pvpEnergyCost:       classEnergyCost(PVP_ENERGY_COST, req.user.characterClass),
       raidCooldownTotalMs: RAID_LOCATION_COOLDOWN_MS,
       inJail:              stats.inJail,
       jailRemainingMs:     stats.inJail     && stats.jailUntil     ? Math.max(0, stats.jailUntil     - now) : 0,
@@ -2245,6 +2324,10 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
   // Clear any expired jail/hospital timers first (idempotent write, benign if racy).
   await checkStatus(req.user.id);
 
+  // Class perks: energy discount / Mana Surge, Bard XP bonus.
+  const energy = await actionEnergy(location.energyCost, req.user);
+  const xpPct  = await xpBonusPct(req.user);
+
   try {
     const result = await prisma.$transaction(async (tx) => {
       // Row-lock this user's Stats row for the whole transaction so concurrent
@@ -2260,17 +2343,17 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
       if (stats.travelDestination) throw { code: 'TRAVELING' };
       const cooldownMs = raidCooldownLeft(stats, location.id);
       if (cooldownMs > 0) throw { code: 'RAID_COOLDOWN', cooldownMs };
-      if (stats.energy < location.energyCost) throw { code: 'NO_ENERGY' };
+      if (stats.energy < energy.cost) throw { code: 'NO_ENERGY' };
 
       const attackPower  = stats.strength + stats.speed + Math.floor(Math.random() * 15);
       const defensePower = location.difficulty + Math.floor(Math.random() * 10);
       const won          = attackPower >= defensePower;
 
       const goldGain = won ? Math.floor(Math.random() * (location.goldMax - location.goldMin + 1)) + location.goldMin : 0;
-      const xpGain   = won ? location.xpGain : Math.floor(location.xpGain * 0.2);
+      const xpGain   = applyXpBonus(won ? location.xpGain : Math.floor(location.xpGain * 0.2), xpPct);
 
       const outcomeData = {
-        energy: { decrement: location.energyCost },
+        energy: { decrement: energy.spent },
         xp:     { increment: xpGain },
         // Start this location's cooldown whether the raid was won or lost.
         [RAID_COOLDOWN_FIELD[location.id]]: new Date(),
@@ -2288,7 +2371,7 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
           outcomeData.inJail    = true;
           outcomeData.jailUntil = new Date(Date.now() + jailMins * 60 * 1000);
         } else {
-          hospitalMins = Math.ceil(location.jailMins / 2);
+          hospitalMins = infirmaryMinutes(Math.ceil(location.jailMins / 2), req.user.characterClass);
           const newHealth = Math.max(1, stats.health - Math.floor(stats.maxHealth * 0.3));
           outcomeData.health = newHealth;
           if (newHealth <= 10) {
@@ -2300,7 +2383,8 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
       }
 
       await tx.stats.update({ where: { userId: req.user.id }, data: outcomeData });
-      return { won, goldGain, xpGain, jailMins, hospitalMins };
+      return { won, goldGain, xpGain, jailMins, hospitalMins,
+               energySpent: energy.spent, energyCost: energy.cost, manaSurge: energy.manaSurge };
     });
 
     const levelUp = result.won ? await checkLevelUp(req.user.id) : { leveledUp: false };
@@ -2359,6 +2443,10 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
   const target = await prisma.user.findUnique({ where: { id: targetId }, include: { stats: true } });
   if (!target || !target.stats) return res.status(404).json({ error: 'Target not found' });
 
+  // Class perks: energy discount / Mana Surge, Bard XP bonus.
+  const energy = await actionEnergy(PVP_ENERGY_COST, req.user);
+  const xpPct  = await xpBonusPct(req.user);
+
   try {
     const result = await prisma.$transaction(async (tx) => {
       // Lock both rows for the duration of the transaction, always in ascending
@@ -2378,18 +2466,18 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
       if (defenderStats.travelDestination) throw { code: 'TARGET_TRAVELING' };
       if (attackerStats.level < PVP_MIN_LEVEL) throw { code: 'LOW_LEVEL' };
       if (defenderStats.level < PVP_MIN_LEVEL) throw { code: 'TARGET_PROTECTED' };
-      if (attackerStats.energy < 20) throw { code: 'NO_ENERGY' };
+      if (attackerStats.energy < energy.cost) throw { code: 'NO_ENERGY' };
 
       // Combat
       const attackPower  = attackerStats.strength + attackerStats.speed     + Math.floor(Math.random() * 20);
       const defensePower = defenderStats.defense   + defenderStats.dexterity + Math.floor(Math.random() * 20);
       const won = attackPower >= defensePower;
 
-      const xpGain     = won ? 30 : 10;
+      const xpGain     = applyXpBonus(won ? 30 : 10, xpPct);
       const goldStolen = won ? Math.floor(defenderStats.gold * (Math.random() * 0.1 + 0.05)) : 0;
 
       const attackerUpdate = {
-        energy: { decrement: 20 },
+        energy: { decrement: energy.spent },
         xp:     { increment: xpGain },
         gold:   { increment: goldStolen }, // 0 on loss, no harm
       };
@@ -2403,7 +2491,7 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
         defenderUpdate.health = newHealth;
         if (newHealth <= 10) {
           defenderUpdate.inHospital    = true;
-          defenderUpdate.hospitalUntil = new Date(Date.now() + 10 * 60 * 1000);
+          defenderUpdate.hospitalUntil = new Date(Date.now() + infirmaryMinutes(10, target.characterClass) * 60 * 1000);
           defenderUpdate.health        = 1;
           defenderHospitalized         = true;
         }
@@ -2413,7 +2501,7 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
         attackerUpdate.health = newHealth;
         if (newHealth <= 10) {
           attackerUpdate.inHospital    = true;
-          attackerUpdate.hospitalUntil = new Date(Date.now() + 8 * 60 * 1000);
+          attackerUpdate.hospitalUntil = new Date(Date.now() + infirmaryMinutes(8, req.user.characterClass) * 60 * 1000);
           attackerUpdate.health        = 1;
         }
       }
@@ -2423,7 +2511,8 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
         await tx.stats.update({ where: { userId: targetId }, data: defenderUpdate });
       }
 
-      return { won, goldStolen, xpGain, defenderHospitalized };
+      return { won, goldStolen, xpGain, defenderHospitalized,
+               energySpent: energy.spent, energyCost: energy.cost, manaSurge: energy.manaSurge };
     });
 
     const levelUp = await checkLevelUp(req.user.id);
@@ -2449,7 +2538,7 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
     if (e && e.code === 'TARGET_TRAVELING') return res.status(400).json({ error: 'That lord is on the road and out of reach' });
     if (e && e.code === 'LOW_LEVEL') return res.status(400).json({ error: `You must reach level ${PVP_MIN_LEVEL} before you can attack other lords`, minLevel: PVP_MIN_LEVEL });
     if (e && e.code === 'TARGET_PROTECTED') return res.status(400).json({ error: `That lord is under level ${PVP_MIN_LEVEL} and protected from attack`, minLevel: PVP_MIN_LEVEL });
-    if (e && e.code === 'NO_ENERGY') return res.status(400).json({ error: 'Not enough energy — attacks cost 20 energy' });
+    if (e && e.code === 'NO_ENERGY') return res.status(400).json({ error: `Not enough energy — attacks cost ${energy.cost} energy` });
     logError('/api/raid/player error:', e);
     res.status(500).json({ error: 'Something went wrong' });
   }
@@ -3256,6 +3345,14 @@ app.get('/api/wiki', async (req, res) => {
       restGoldCost: 30,
       restGoldCostCleric: 15,
       raidLocationCooldownMinutes: RAID_LOCATION_COOLDOWN_MS / 60000,
+      pvpEnergyCost: PVP_ENERGY_COST,
+      classPerks: {
+        energyDiscountPct:        CLASS_ENERGY_DISCOUNT_PCT,
+        manaSurgeChancePct:       Math.round(MANA_SURGE_CHANCE * 100),
+        bardXpBonusPct:           BARD_CLASS_XP_BONUS_PCT,
+        silverTongueXpBonusPct:   SILVER_TONGUE_XP_BONUS_PCT,
+        necromancerInfirmaryCutPct: NECROMANCER_INFIRMARY_CUT_PCT,
+      },
     };
 
     res.json({ classes, skills, zones, raidLocations, items, mechanics });
@@ -3273,7 +3370,8 @@ app.get('/api/monsters/zones', async (req, res) => {
     const range = monsterLevelRange(z, playerLevel);
     return {
       id: z.id, name: z.name, tier: z.tier, desc: z.desc,
-      levelMin: z.levelMin, levelMax: z.levelMax, energyCost: z.energyCost,
+      levelMin: z.levelMin, levelMax: z.levelMax,
+      energyCost: classEnergyCost(z.energyCost, req.user.characterClass), baseEnergyCost: z.energyCost,
       locked: playerLevel < z.levelMin,       // can't hunt here yet
       foeLevelMin: range.min, foeLevelMax: range.max, // what this player will actually meet
     };
@@ -3313,6 +3411,9 @@ app.post('/api/monsters/start', validate(schemas.monstersStart), async (req, res
   const existing = await prisma.combatSession.findUnique({ where: { userId: req.user.id } });
   if (existing) return res.status(400).json({ error: 'You are already in a fight. Finish or flee first.' });
 
+  // Class perks: energy discount / Mana Surge on starting a hunt.
+  const energy = await actionEnergy(zone.energyCost, req.user);
+
   try {
     const session = await prisma.$transaction(async (tx) => {
       const rows = await tx.$queryRaw`
@@ -3324,12 +3425,14 @@ app.post('/api/monsters/start', validate(schemas.monstersStart), async (req, res
       if (stats.inHospital) throw { code: 'HOSPITAL' };
       if (stats.travelDestination) throw { code: 'TRAVELING' };
       if (stats.level < zone.levelMin) throw { code: 'LEVEL_TOO_LOW', minLevel: zone.levelMin };
-      if (stats.energy < zone.energyCost) throw { code: 'NO_ENERGY' };
+      if (stats.energy < energy.cost) throw { code: 'NO_ENERGY' };
 
-      await tx.stats.update({
-        where: { userId: req.user.id },
-        data: { energy: { decrement: zone.energyCost } },
-      });
+      if (energy.spent > 0) {
+        await tx.stats.update({
+          where: { userId: req.user.id },
+          data: { energy: { decrement: energy.spent } },
+        });
+      }
 
       const template = zone.monsters[Math.floor(Math.random() * zone.monsters.length)];
       const range = monsterLevelRange(zone, stats.level);
@@ -3350,7 +3453,7 @@ app.post('/api/monsters/start', validate(schemas.monstersStart), async (req, res
       });
     });
 
-    res.json({ session });
+    res.json({ session, energySpent: energy.spent, energyCost: energy.cost, manaSurge: energy.manaSurge });
   } catch (e) {
     if (e && e.code === 'JAILED')    return res.status(400).json({ error: 'You are held in the Stewards’ Gaol' });
     if (e && e.code === 'HOSPITAL')  return res.status(400).json({ error: 'You are in the Infirmary' });
@@ -3378,6 +3481,9 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
     }
     if (!await hasSkill(req.user.id, skillKey)) return res.status(403).json({ error: 'Skill not unlocked' });
   }
+
+  // Bard XP perks (applied only if this turn wins the fight).
+  const xpPct = await xpBonusPct(req.user);
 
   // Apply energy regen and clear expired jail/hospital timers before locking.
   try { await checkStatus(req.user.id); } catch (e) { logError('/api/monsters/turn status refresh failed', e); }
@@ -3456,7 +3562,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       // Check for victory before the monster retaliates
       if (monsterHealth <= 0) {
         let goldReward = 10 + session.monsterLevel * 4 + Math.floor(Math.random() * 10);
-        const xpReward = 8 + session.monsterLevel * 3;
+        const xpReward = applyXpBonus(8 + session.monsterLevel * 3, xpPct);
 
         // Skill gold effects (only ever on a won fight).
         const skillBonuses = [];
@@ -3515,7 +3621,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
 
       // Defeat check
       if (playerHealth <= COMBAT_DEFEAT_HEALTH) {
-        const hospitalMins = 5 + Math.ceil(session.monsterLevel / 5);
+        const hospitalMins = infirmaryMinutes(5 + Math.ceil(session.monsterLevel / 5), req.user.characterClass);
         await tx.stats.update({
           where: { userId: req.user.id },
           data: {

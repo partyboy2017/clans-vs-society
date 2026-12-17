@@ -69,7 +69,7 @@ const CLASSES = {
     label: 'Bard',
     baseStats: { dexterity: 5, speed: 3, intelligence: 3, maxEnergy: 10, energy: 10 },
     perLevel:  { dexterity: 1, intelligence: 1 },
-    desc: 'Words are their weapon. Earns bonus XP everywhere and may charm extra coin from the crowd.',
+    desc: '[LORE PENDING R-001] Words are their weapon. Earns bonus XP everywhere and may charm extra coin from the crowd.',
   },
 };
 
@@ -1127,10 +1127,10 @@ app.post('/api/choose-class', validate(schemas.chooseClass), async (req, res) =>
 // Energy discounts apply to every energy spend EXCEPT combat skills, which stay
 // at the flat cost in their description (D-007, default A). Same for Mana Surge.
 //   Magician — CLASSES.MAGICIAN.desc: "Actions cost 25% less energy."
-//   Bard     — 10% off, from the old (never called) energyCost() helper. Not in
-//              the Bard description; see owner question D-014.
-// Rounded down (the old helper's rule), so 15 → 11 for a Magician, 13 for a Bard.
-const CLASS_ENERGY_DISCOUNT_PCT = { MAGICIAN: 25, BARD: 10 };
+// Only the Magician has a discount. Bards pay normal energy (D-015: the old
+// Bard 10% helper never ran in the live game and was removed).
+// Rounded down (the old helper's rule), so 15 → 11 for a Magician.
+const CLASS_ENERGY_DISCOUNT_PCT = { MAGICIAN: 25 };
 const MANA_SURGE_CHANCE = 0.20; // MAGICIAN_3: "20% chance any action costs 0 energy."
 
 // Energy price of a non-combat-skill action for this class (before Mana Surge).
@@ -1156,20 +1156,15 @@ async function actionEnergy(base, user) {
   return { cost, spent: surge ? 0 : cost, manaSurge: surge };
 }
 
-// XP perks. Percentages add together, then the total is rounded to the nearest
-// whole point. Applies to XP from training, raids and monster fights (not to
-// XP printed on consumables — owner question D-016).
-//   Bard class  — "Earns bonus XP everywhere". No number in the description:
-//                 DEFAULT 10% chosen here, owner question D-015.
+// XP perks. The total is rounded to the nearest whole point. Applies to XP
+// from training, raids and monster fights (not to XP printed on consumables).
 //   Silver Tongue (BARD_1) — "+10% XP from all actions."
-const BARD_CLASS_XP_BONUS_PCT = 10; // DEFAULT — not stated in the class text (D-015)
+// There is no class-wide Bard XP bonus (D-016: removed; only the skill gives XP).
 const SILVER_TONGUE_XP_BONUS_PCT = 10;
 
 async function xpBonusPct(user) {
   if (!user || user.characterClass !== 'BARD') return 0;
-  let pct = BARD_CLASS_XP_BONUS_PCT;
-  if (await hasSkill(user.id, 'BARD_1')) pct += SILVER_TONGUE_XP_BONUS_PCT;
-  return pct;
+  return (await hasSkill(user.id, 'BARD_1')) ? SILVER_TONGUE_XP_BONUS_PCT : 0;
 }
 
 function applyXpBonus(base, pct) {
@@ -1177,10 +1172,9 @@ function applyXpBonus(base, pct) {
   return Math.round(base * (100 + pct) / 100);
 }
 
-// Necromancer — "Rises from injury faster". No number in the description:
-// DEFAULT 25% shorter Infirmary stays (rounded up, at least 1 minute), owner
-// question D-017.
-const NECROMANCER_INFIRMARY_CUT_PCT = 25; // DEFAULT — not stated in the class text (D-017)
+// Necromancer — "Rises from injury faster": 15% shorter Infirmary stays
+// (rounded up, at least 1 minute). Owner decision D-018.
+const NECROMANCER_INFIRMARY_CUT_PCT = 15;
 
 function infirmaryMinutes(mins, characterClass) {
   if (characterClass !== 'NECROMANCER') return mins;
@@ -2052,7 +2046,7 @@ app.post('/api/training/train', validate(schemas.trainingTrain), blockIfDetained
   const now    = new Date();
   const cutoff = new Date(now.getTime() - TRAINING_COOLDOWN_MS);
 
-  // Class perks: energy discount / Mana Surge, and Bard XP bonus.
+  // Class perks: energy discount / Mana Surge, and Silver Tongue XP bonus.
   const energy = await actionEnergy(cfg.energyCost, req.user);
   const xpGain = applyXpBonus(cfg.xpGain, await xpBonusPct(req.user));
 
@@ -2324,7 +2318,7 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
   // Clear any expired jail/hospital timers first (idempotent write, benign if racy).
   await checkStatus(req.user.id);
 
-  // Class perks: energy discount / Mana Surge, Bard XP bonus.
+  // Class perks: energy discount / Mana Surge, Silver Tongue XP bonus.
   const energy = await actionEnergy(location.energyCost, req.user);
   const xpPct  = await xpBonusPct(req.user);
 
@@ -2443,7 +2437,7 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
   const target = await prisma.user.findUnique({ where: { id: targetId }, include: { stats: true } });
   if (!target || !target.stats) return res.status(404).json({ error: 'Target not found' });
 
-  // Class perks: energy discount / Mana Surge, Bard XP bonus.
+  // Class perks: energy discount / Mana Surge, Silver Tongue XP bonus.
   const energy = await actionEnergy(PVP_ENERGY_COST, req.user);
   const xpPct  = await xpBonusPct(req.user);
 
@@ -3349,7 +3343,6 @@ app.get('/api/wiki', async (req, res) => {
       classPerks: {
         energyDiscountPct:        CLASS_ENERGY_DISCOUNT_PCT,
         manaSurgeChancePct:       Math.round(MANA_SURGE_CHANCE * 100),
-        bardXpBonusPct:           BARD_CLASS_XP_BONUS_PCT,
         silverTongueXpBonusPct:   SILVER_TONGUE_XP_BONUS_PCT,
         necromancerInfirmaryCutPct: NECROMANCER_INFIRMARY_CUT_PCT,
       },
@@ -3482,7 +3475,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
     if (!await hasSkill(req.user.id, skillKey)) return res.status(403).json({ error: 'Skill not unlocked' });
   }
 
-  // Bard XP perks (applied only if this turn wins the fight).
+  // Silver Tongue XP perk (applied only if this turn wins the fight).
   const xpPct = await xpBonusPct(req.user);
 
   // Apply energy regen and clear expired jail/hospital timers before locking.

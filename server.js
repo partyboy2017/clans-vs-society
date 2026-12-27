@@ -69,7 +69,7 @@ const CLASSES = {
     label: 'Bard',
     baseStats: { dexterity: 5, speed: 3, intelligence: 3, maxEnergy: 10, energy: 10 },
     perLevel:  { dexterity: 1, intelligence: 1 },
-    desc: '[LORE PENDING R-001] Words are their weapon. Earns bonus XP everywhere and may charm extra coin from the crowd.',
+    desc: 'Words are their weapon. Every deed has a tale-price, and Bards are the only ones who collect it.',
   },
 };
 
@@ -1244,6 +1244,26 @@ const SILVER_TONGUE_XP_BONUS_PCT = 10;
 async function xpBonusPct(user) {
   if (!user || user.characterClass !== 'BARD') return 0;
   return (await hasSkill(user.id, 'BARD_1')) ? SILVER_TONGUE_XP_BONUS_PCT : 0;
+}
+
+// Bard — the tale-price (D-017, lore L-026): after the Bard's own win in an NPC
+// raid or a monster fight, a TALE_PRICE_CHANCE_PCT% chance the crowd pays
+// TALE_PRICE_BONUS_PCT% of the gold won (rounded down, at least 1 gold).
+// "Gold won" is the base gold of the raid or fight only: skill gold (Backstab's
+// doubled gold, Ballad of Greed's bonus) is not counted and the tale-price is
+// never applied to itself. Not applied to PvP attacks (owner question D-026).
+const TALE_PRICE_CHANCE_PCT = 10;
+const TALE_PRICE_BONUS_PCT  = 10;
+
+// Returns the bonus gold (0 if it doesn't trigger). Call only on a win.
+function rollTalePrice(characterClass, baseGold) {
+  if (characterClass !== 'BARD' || !(baseGold > 0)) return 0;
+  if (Math.random() * 100 >= TALE_PRICE_CHANCE_PCT) return 0;
+  return Math.max(1, Math.floor(baseGold * TALE_PRICE_BONUS_PCT / 100));
+}
+
+function talePriceLine(n) {
+  return `Word spreads. The crowd pays the tale-price: +${n} gold.`;
 }
 
 function applyXpBonus(base, pct) {
@@ -2460,8 +2480,10 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
       let hospitalMins = 0;
       let hpLost       = 0;
 
+      const talePrice = won ? rollTalePrice(req.user.characterClass, goldGain) : 0;
+
       if (won) {
-        outcomeData.gold = { increment: goldGain };
+        outcomeData.gold = { increment: goldGain + talePrice };
       } else {
         const caught = Math.random() < location.jailChance;
         if (caught) {
@@ -2484,14 +2506,14 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
       }
 
       await tx.stats.update({ where: { userId: req.user.id }, data: outcomeData });
-      return { won, goldGain, xpGain, jailMins, hospitalMins, hpLost,
+      return { won, goldGain, talePrice, xpGain, jailMins, hospitalMins, hpLost,
                energySpent: energy.spent, energyCost: energy.cost, manaSurge: energy.manaSurge };
     });
 
     const levelUp = result.won ? await checkLevelUp(req.user.id) : { leveledUp: false };
 
     if (result.won) {
-      logActivity(req.user.id, 'raid', `Raided ${location.name} — won ${result.goldGain} gold, +${result.xpGain} XP.`);
+      logActivity(req.user.id, 'raid', `Raided ${location.name} — won ${result.goldGain} gold, +${result.xpGain} XP.${result.talePrice ? ' ' + talePriceLine(result.talePrice) : ''}`);
     } else if (result.jailMins > 0) {
       logActivity(req.user.id, 'raid', `Caught raiding ${location.name} — thrown in jail for ${result.jailMins}m.`);
     } else if (result.hospitalMins > 0) {
@@ -3494,6 +3516,8 @@ app.get('/api/wiki', async (req, res) => {
         manaSurgeChancePct:       Math.round(MANA_SURGE_CHANCE * 100),
         silverTongueXpBonusPct:   SILVER_TONGUE_XP_BONUS_PCT,
         necromancerInfirmaryCutPct: NECROMANCER_INFIRMARY_CUT_PCT,
+        talePriceChancePct:       TALE_PRICE_CHANCE_PCT,
+        talePriceBonusPct:        TALE_PRICE_BONUS_PCT,
       },
     };
 
@@ -3704,6 +3728,8 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       // Check for victory before the monster retaliates
       if (monsterHealth <= 0) {
         let goldReward = 10 + session.monsterLevel * 4 + Math.floor(Math.random() * 10);
+        // Tale-price is worked out on the base fight gold, before skill gold.
+        const talePrice = rollTalePrice(req.user.characterClass, goldReward);
         const xpReward = applyXpBonus(8 + session.monsterLevel * 3, xpPct);
 
         // Skill gold effects (only ever on a won fight).
@@ -3724,7 +3750,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
 
         await tx.stats.update({
           where: { userId: req.user.id },
-          data: { gold: { increment: goldReward }, xp: { increment: xpReward }, health: playerHealth },
+          data: { gold: { increment: goldReward + talePrice }, xp: { increment: xpReward }, health: playerHealth },
         });
 
         // Roll loot drops, if this monster has a loot table.
@@ -3748,7 +3774,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
 
         await tx.combatSession.delete({ where: { userId: req.user.id } });
 
-        return { won: true, log, goldReward, xpReward, drops, skillBonuses, energySpent, monsterName: session.monsterName };
+        return { won: true, log, goldReward, talePrice, xpReward, drops, skillBonuses, energySpent, monsterName: session.monsterName };
       }
 
       // Monster's turn (skipped if stunned by Shield Bash)
@@ -3793,6 +3819,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       if (result.skillBonuses && result.skillBonuses.length) {
         msg += ` (Skill bonus: ${result.skillBonuses.map(b => `${b.skillName} +${b.gold} gold`).join(', ')}.)`;
       }
+      if (result.talePrice) msg += ` ${talePriceLine(result.talePrice)}`;
       if (result.drops && result.drops.length) {
         msg += ` Found: ${result.drops.map(d => `${d.qty}x ${d.name}`).join(', ')}.`;
       }

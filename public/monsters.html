@@ -349,6 +349,14 @@
           modalStats.push({ label: b.skillName.toUpperCase(), value: `+${b.gold} g`, cls: 'pos' });
         });
 
+        let victoryText = `You have slain the ${data.monsterName}.`;
+        if(data.talePrice > 0){
+          const tale = `Word spreads. The crowd pays the tale-price: +${data.talePrice} gold.`;
+          addLog(`<span class="gold-gain">${tale}</span>`);
+          victoryText += ` ${tale}`;
+          modalStats.push({ label: 'TALE-PRICE', value: `+${data.talePrice} g`, cls: 'pos' });
+        }
+
         if(data.drops && data.drops.length){
           data.drops.forEach(d => {
             addLog(`You found <span class="gain">${d.qty}x ${escHtml(d.name)}</span>.`);
@@ -356,7 +364,7 @@
           });
         }
 
-        showModal('⚔', 'Victory!', `You have slain the ${data.monsterName}.`, modalStats);
+        showModal('⚔', 'Victory!', victoryText, modalStats);
         if(data.leveledUp){
           addLog(`<span class="levelup">⚔ Level ${data.newLevel} achieved! 3 stat points awarded.</span>`);
         }

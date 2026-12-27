@@ -14,6 +14,15 @@
                      #modal-sub #modal-stats
    ============================================================ */
 
+/* ---------- HTML escaping ---------- */
+// Use on any player- or admin-supplied text (names, item names/descriptions,
+// activity messages) before it goes into innerHTML, so it shows as text and
+// can never run as code. (Pages with their own `esc` keep it; this name
+// doesn't clash with theirs.)
+function escHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
 /* ---------- Toast ---------- */
 function showToast(msg, isLevelUp = false) {
   const t = document.getElementById('toast');
@@ -25,6 +34,7 @@ function showToast(msg, isLevelUp = false) {
 }
 
 /* ---------- Activity log ---------- */
+// `html` is markup: callers wrap any player/admin-supplied part in escHtml().
 function addLog(html) {
   const list = document.getElementById('log-list');
   if (!list) return;
@@ -123,7 +133,7 @@ function showModal(icon, title, sub, stats = []) {
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-sub').textContent = sub;
   document.getElementById('modal-stats').innerHTML = stats.map(s =>
-    `<div class="modal-stat"><span class="label">${s.label}</span><span class="value ${s.cls || ''}">${s.value}</span></div>`
+    `<div class="modal-stat"><span class="label">${escHtml(s.label)}</span><span class="value ${escHtml(s.cls || '')}">${escHtml(s.value)}</span></div>`
   ).join('');
   document.getElementById('modal-overlay').classList.add('show');
 }

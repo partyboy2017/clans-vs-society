@@ -656,10 +656,13 @@ app.use('/api', async (req, res, next) => {
 // guarded UPDATE on Stats.lastActionAt, so it holds across parallel requests
 // and across multiple server instances. Runs after the travel/city checks, so
 // a refused-for-another-reason action doesn't use up the slot. (D-025)
+// Turns inside a monster fight (/monsters/turn) are NOT throttled (D-025 = D):
+// they spend no energy and each turn is already serialised on the combat
+// session, so fights stay snappy.
 const ACTION_THROTTLE_MS = 500;
 const THROTTLED_ACTIONS = new Set([
   '/training/train', '/raid/npc', '/raid/player',
-  '/monsters/start', '/monsters/turn', '/action/skill',
+  '/monsters/start', '/action/skill',
 ]);
 app.use('/api', async (req, res, next) => {
   if (req.method !== 'POST' || !THROTTLED_ACTIONS.has(req.path) || !req.isAuthenticated() || !req.user.stats) return next();

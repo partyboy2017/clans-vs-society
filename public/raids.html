@@ -293,7 +293,7 @@
       const inInfirmary     = !!p.stats?.inInfirmary;
       return `
       <tr>
-        <td><div class="target-name">${p.characterName||'Unknown'}</div></td>
+        <td><div class="target-name">${escHtml(p.characterName||'Unknown')}</div></td>
         <td><span class="lvl-badge">LVL ${p.stats?.level??'?'}</span></td>
         <td class="stat-cell">${p.stats?.strength??'?'}</td>
         <td class="stat-cell">${p.stats?.defense??'?'}</td>
@@ -303,11 +303,15 @@
             ? `<span class="protected-tag" title="Lords under level ${PVP_MIN_LEVEL} can't be attacked">PROTECTED</span>`
             : inInfirmary
             ? `<span class="protected-tag" title="Lords in the Infirmary can't be attacked">IN INFIRMARY</span>`
-            : `<button class="attack-btn" ${isRestricted || tooLow ? 'disabled' : ''} ${tooLow ? `title="Reach level ${PVP_MIN_LEVEL} to attack"` : ''} onclick="attackPlayer(${p.id}, '${p.characterName}')">
+            : `<button class="attack-btn" ${isRestricted || tooLow ? 'disabled' : ''} ${tooLow ? `title="Reach level ${PVP_MIN_LEVEL} to attack"` : ''} data-target-id="${p.id}" data-target-name="${escHtml(p.characterName||'Unknown')}">
             Attack
           </button>`}
         </td>
       </tr>`; }).join('');
+    // Names travel in data- attributes, never inside inline JS.
+    body.querySelectorAll('.attack-btn[data-target-id]').forEach(btn => {
+      btn.addEventListener('click', () => attackPlayer(Number(btn.dataset.targetId), btn.dataset.targetName));
+    });
   }
 
   async function loadPlayers(){
@@ -377,7 +381,7 @@
 
     noteManaSurge(data);
     if(data.won){
-      addLog(`You attacked <span class="gain">${targetName}</span> and won. <span class="gold-gain">+${data.goldStolen} gold stolen.</span> <span class="gain">+${data.xpGain} XP</span>`);
+      addLog(`You attacked <span class="gain">${escHtml(targetName)}</span> and won. <span class="gold-gain">+${data.goldStolen} gold stolen.</span> <span class="gain">+${data.xpGain} XP</span>`);
       showModal('⚔', 'Victory!', `You defeated ${targetName} in combat.`, [
         { label: 'GOLD STOLEN', value: `+${data.goldStolen} g`, cls: 'pos' },
         { label: 'XP GAINED',   value: `+${data.xpGain}`,      cls: 'pos' },
@@ -385,8 +389,8 @@
       ]);
     } else {
       addLog(data.attackerHospitalized
-        ? `You attacked <span class="loss">${targetName}</span> and lost. <span class="loss">Sent to the Infirmary for ${data.attackerHospitalMins} minutes.</span>`
-        : `You attacked <span class="loss">${targetName}</span> and lost. You escaped injured.`);
+        ? `You attacked <span class="loss">${escHtml(targetName)}</span> and lost. <span class="loss">Sent to the Infirmary for ${data.attackerHospitalMins} minutes.</span>`
+        : `You attacked <span class="loss">${escHtml(targetName)}</span> and lost. You escaped injured.`);
       showModal('⚕', 'Defeated!', `${targetName} repelled your attack and you were ${data.attackerHospitalized ? 'badly wounded' : 'injured'}.`, [
         { label: 'RESULT',    value: data.attackerHospitalized ? `Infirmary, ${data.attackerHospitalMins} minutes` : 'Escaped injured', cls: 'neg' },
         { label: 'XP GAINED', value: `+${data.xpGain}`,  cls: 'pos' },

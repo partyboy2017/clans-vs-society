@@ -148,6 +148,8 @@
 <script src="/nav.js"></script>
 <script>
   let wikiData = null;
+  // Escapes player/admin-supplied text before it goes into innerHTML.
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
   const FALLBACK_ICON = '/assets/items/_fallback/default-item.png';
 
   function switchTab(tab){
@@ -246,7 +248,7 @@
       const labels = { health: 'Health', energy: 'Energy', xp: 'XP', gold: 'Gold' };
       return `+${v} ${labels[k] || k}`;
     });
-    return parts.join(', ');
+    return esc(parts.join(', '));
   }
 
   function renderItems(){
@@ -254,12 +256,12 @@
       const effectText = parseEffectDisplay(item.effect);
       const sellValue = Math.max(1, Math.floor(item.basePrice * 0.5));
       return `
-        <div class="item-mini-card" data-search="${(item.name+' '+item.description+' '+item.type).toLowerCase()}">
-          <div class="item-mini-icon"><img src="${item.icon || FALLBACK_ICON}" alt="" width="38" height="38" loading="lazy" onerror="this.onerror=null;this.src='${FALLBACK_ICON}';"></div>
+        <div class="item-mini-card" data-search="${esc((item.name+' '+item.description+' '+item.type).toLowerCase())}">
+          <div class="item-mini-icon"><img src="${esc(item.icon || FALLBACK_ICON)}" alt="" width="38" height="38" loading="lazy" onerror="this.onerror=null;this.src='${FALLBACK_ICON}';"></div>
           <div>
-            <div class="item-mini-type ${item.type}">${item.type}</div>
-            <div class="item-mini-name">${item.name}</div>
-            <div class="item-mini-desc">${item.description}</div>
+            <div class="item-mini-type ${esc(item.type)}">${esc(item.type)}</div>
+            <div class="item-mini-name">${esc(item.name)}</div>
+            <div class="item-mini-desc">${esc(item.description)}</div>
             ${effectText ? `<div class="item-mini-desc" style="color:var(--green-bright);font-style:normal;">${effectText}</div>` : ''}
             <div class="item-mini-price">${item.basePrice}g buy · ${sellValue}g sell</div>
           </div>

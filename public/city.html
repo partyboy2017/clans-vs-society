@@ -197,6 +197,8 @@
 <script src="/nav.js"></script>
 <script>
   const cityId = window.location.pathname.split('/city/')[1];
+  // Escapes player/admin-supplied text before it goes into innerHTML.
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
   let myGold = 0;
 
   // Where each settlement's painted dot sits on karthul-map.png (percent of
@@ -310,13 +312,13 @@
       <div class="shop-grid">
         ${city.shopItems.map(i => `
           <div class="shop-card gilt">
-            <div class="item-type">${i.type}</div>
-            <div class="item-name">${i.name}</div>
-            ${i.effect ? `<div class="item-effect">${i.effect}</div>` : ''}
-            <div class="item-desc">${i.description}</div>
+            <div class="item-type">${esc(i.type)}</div>
+            <div class="item-name">${esc(i.name)}</div>
+            ${i.effect ? `<div class="item-effect">${esc(i.effect)}</div>` : ''}
+            <div class="item-desc">${esc(i.description)}</div>
             <div class="shop-footer">
               <div class="shop-price">${i.basePrice.toLocaleString()} g</div>
-              <button class="buy-btn" onclick="buy(${i.id}, '${i.name.replace(/'/g, "\\'")}', ${i.basePrice})">Buy</button>
+              <button class="buy-btn" data-item-id="${i.id}" data-item-name="${esc(i.name)}" data-price="${i.basePrice}">Buy</button>
             </div>
           </div>`).join('')}
       </div>` : `<div class="empty-state gilt">No goods for sale here right now.</div>`;
@@ -352,6 +354,10 @@
       ${section('Nearby Raid Targets')}
       ${raidsHtml}
     `;
+    // Item names travel in data- attributes, never inside inline JS.
+    document.querySelectorAll('#content .buy-btn[data-item-id]').forEach(btn => {
+      btn.addEventListener('click', () => buy(Number(btn.dataset.itemId), btn.dataset.itemName, Number(btn.dataset.price)));
+    });
   }
 
   async function buy(itemId, name, price){
@@ -385,7 +391,7 @@
       const res = await fetch(`/api/cities/${cityId}`);
       const city = await res.json();
       if (!res.ok) {
-        document.getElementById('content').innerHTML = `<div class="empty-state gilt">${city.error || 'Unknown settlement.'}</div>`;
+        document.getElementById('content').innerHTML = `<div class="empty-state gilt">${esc(city.error || 'Unknown settlement.')}</div>`;
         return;
       }
 

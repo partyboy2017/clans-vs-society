@@ -215,7 +215,7 @@
   }
 
   function itemIconHtml(iconPath){
-    const src = iconPath || FALLBACK_ICON;
+    const src = escHtml(iconPath || FALLBACK_ICON);
     return `<div class="item-icon-wrap"><img src="${src}" alt="" width="52" height="52" loading="lazy" onerror="this.onerror=null;this.src='${FALLBACK_ICON}';"></div>`;
   }
 
@@ -230,15 +230,15 @@
       const sellValue = Math.max(1, Math.floor(inv.item.basePrice * 0.5));
       return `
         <div class="item-card">
-          <div class="item-type ${inv.item.type}">${inv.item.type}</div>
+          <div class="item-type ${escHtml(inv.item.type)}">${escHtml(inv.item.type)}</div>
           ${itemIconHtml(inv.item.icon)}
-          <div class="item-name">${inv.item.name}</div>
-          <div class="item-desc">${inv.item.description}</div>
+          <div class="item-name">${escHtml(inv.item.name)}</div>
+          <div class="item-desc">${escHtml(inv.item.description)}</div>
           <div class="item-footer">
             <span class="item-qty">Qty: ${inv.quantity}</span>
             <div style="display:flex;gap:0.4rem;">
-              ${usable ? `<button class="item-btn" data-action="use" data-inv-id="${inv.id}" data-item-name="${inv.item.name.replace(/"/g,'&quot;')}">Use</button>` : ''}
-              <button class="item-btn sell" data-action="sell" data-inv-id="${inv.id}" data-item-name="${inv.item.name.replace(/"/g,'&quot;')}">Sell ${sellValue}g</button>
+              ${usable ? `<button class="item-btn" data-action="use" data-inv-id="${inv.id}" data-item-name="${escHtml(inv.item.name)}">Use</button>` : ''}
+              <button class="item-btn sell" data-action="sell" data-inv-id="${inv.id}" data-item-name="${escHtml(inv.item.name)}">Sell ${sellValue}g</button>
             </div>
           </div>
         </div>`;
@@ -265,7 +265,7 @@
     } catch(e){ showToast(e.message); return; }
 
     const gains = (data.applied || []).map(a => `<span class="gain">+${a.amount} ${a.stat}</span>`).join(' ');
-    addLog(`You used <span class="gain">${itemName}</span>. ${gains}`);
+    addLog(`You used <span class="gain">${escHtml(itemName)}</span>. ${gains}`);
     showToast(`Used ${itemName}`);
 
     if(data.leveledUp){
@@ -281,7 +281,7 @@
       data = await apiPost('/api/inventory/sell', { inventoryId: parseInt(inventoryId, 10), quantity: 1 });
     } catch(e){ showToast(e.message); return; }
 
-    addLog(`You sold <span class="loss">${itemName}</span> for <span class="gain">+${data.totalValue} gold</span>.`);
+    addLog(`You sold <span class="loss">${escHtml(itemName)}</span> for <span class="gain">+${data.totalValue} gold</span>.`);
     showToast(`Sold ${itemName} for ${data.totalValue}g`);
 
     await loadPlayer();

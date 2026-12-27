@@ -475,10 +475,45 @@ app.use(session({
   saveUninitialized: false,
   cookie: {
     maxAge: 30 * 24 * 60 * 60 * 1000, // 30 days
+    httpOnly: true,   // page scripts can't read the session cookie
+    sameSite: 'lax',  // not sent on cross-site POSTs (CSRF), still sent on the Google sign-in redirect back
+    // HTTPS-only in production (Railway terminates TLS; 'trust proxy' above lets
+    // express-session see that). Plain http://localhost keeps working in dev.
+    // COOKIE_SECURE=false / true overrides (e.g. if sign-in ever stops sticking).
+    secure: process.env.COOKIE_SECURE ? process.env.COOKIE_SECURE === 'true'
+      : (process.env.NODE_ENV === 'production' || !!process.env.RAILWAY_ENVIRONMENT_NAME),
   },
 }));
 app.use(passport.initialize());
 app.use(passport.session());
+
+// ─── Same-origin check for API writes (CSRF) ─────────────────────────────────
+// Every state-changing /api call (POST/PUT/PATCH/DELETE, admin included) must
+// come from our own pages. Browsers attach an Origin header to those requests;
+// if it names another site, the request is refused. Accepted origins: APP_URL's
+// origin and the origin the request itself was made to (so localhost and
+// Railway preview URLs work without extra config). With no Origin header we
+// fall back to Referer: a foreign Referer is refused, a missing one is allowed
+// (non-browser tools and privacy settings strip it; cross-site browser POSTs
+// always carry Origin, and sameSite=lax keeps the cookie off them anyway).
+// The Google OAuth callback is a GET and never reaches this check.
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const originOf = (url) => { try { return new URL(url).origin; } catch { return null; } };
+const APP_ORIGIN = originOf(process.env.APP_URL || 'https://clans-vs-society-production.up.railway.app');
+function isOwnOrigin(req, origin) {
+  return !!origin && (origin === APP_ORIGIN || origin === `${req.protocol}://${req.get('host')}`);
+}
+app.use('/api', (req, res, next) => {
+  if (SAFE_METHODS.has(req.method)) return next();
+  const origin = req.get('origin');
+  if (origin !== undefined) {
+    if (isOwnOrigin(req, origin)) return next();
+  } else {
+    const referer = req.get('referer');
+    if (referer === undefined || isOwnOrigin(req, originOf(referer))) return next();
+  }
+  res.status(403).json({ error: 'Request refused: it did not come from the realm itself.' });
+});
 // Kicks out banned players and keeps User.lastSeenAt fresh ("online now").
 admin.installPresence(app, { prisma });
 
@@ -614,6 +649,37 @@ app.use('/api', async (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// ─── Action throttle ──────────────────────────────────────────────────────────
+// Energy-spending actions are taken one at a time: a second one from the same
+// lord within ACTION_THROTTLE_MS is refused with a 429, so a burst of clicks (or
+// a script) can't fire a stack of actions at once. The check-and-claim is one
+// guarded UPDATE on Stats.lastActionAt, so it holds across parallel requests
+// and across multiple server instances. Runs after the travel/city checks, so
+// a refused-for-another-reason action doesn't use up the slot. (D-025)
+const ACTION_THROTTLE_MS = 500;
+const THROTTLED_ACTIONS = new Set([
+  '/training/train', '/raid/npc', '/raid/player',
+  '/monsters/start', '/monsters/turn', '/action/skill',
+]);
+app.use('/api', async (req, res, next) => {
+  if (req.method !== 'POST' || !THROTTLED_ACTIONS.has(req.path) || !req.isAuthenticated() || !req.user.stats) return next();
+  try {
+    const now = new Date();
+    const claimed = await prisma.stats.updateMany({
+      where: {
+        userId: req.user.id,
+        OR: [{ lastActionAt: null }, { lastActionAt: { lte: new Date(now.getTime() - ACTION_THROTTLE_MS) } }],
+      },
+      data: { lastActionAt: now },
+    });
+    if (claimed.count === 0) {
+      res.set('Retry-After', '1');
+      return res.status(429).json({ error: 'Steady, lord. One deed at a time.', throttled: true, retryAfterMs: ACTION_THROTTLE_MS });
+    }
+    next();
+  } catch (e) { next(e); }
+});
+
 // ─── Email ────────────────────────────────────────────────────────────────────
 
 // Railway blocks outbound SMTP on Free/Trial/Hobby plans, so we send email
@@ -621,6 +687,11 @@ app.use('/api', async (req, res, next) => {
 // If RESEND_API_KEY isn't set, sending is silently skipped rather than
 // crashing the app.
 const APP_URL = process.env.APP_URL || 'https://clans-vs-society-production.up.railway.app';
+
+// Player-typed text going into email HTML is escaped so it shows as text.
+function escapeHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
 
 async function sendWelcomeEmail(toEmail, username) {
   if (!process.env.RESEND_API_KEY || !toEmail) return;
@@ -653,6 +724,7 @@ async function sendFeedbackEmail({ category, message, username, email }) {
   const dest = process.env.FEEDBACK_EMAIL || 'clansvssociety@gmail.com';
   if (!process.env.RESEND_API_KEY) return { ok: false, error: 'Email is not configured' };
 
+  const safeName = escapeHtml(username), safeEmail = escapeHtml(email || 'no email on file');
   const html = `
     <div style="background:#1C1A17;padding:24px;font-family:Georgia,serif;">
       <table role="presentation" width="100%" style="max-width:520px;margin:0 auto;background:#25211C;border:1px solid rgba(176,141,69,0.3);">
@@ -660,9 +732,9 @@ async function sendFeedbackEmail({ category, message, username, email }) {
           <div style="font-family:Georgia,serif;font-size:12px;letter-spacing:2px;text-transform:uppercase;color:#B08D45;margin-bottom:6px;">Clans vs Society — ${category}</div>
           <h2 style="color:#DCCEA6;font-size:18px;margin:0 0 16px;">New ${category} submitted</h2>
           <table role="presentation" width="100%" style="border-collapse:collapse;margin-bottom:16px;">
-            <tr><td style="color:#93897A;font-size:13px;padding:4px 0;">From:</td><td style="color:#ECE4D2;font-size:13px;padding:4px 0;">${username} (${email || 'no email on file'})</td></tr>
+            <tr><td style="color:#93897A;font-size:13px;padding:4px 0;">From:</td><td style="color:#ECE4D2;font-size:13px;padding:4px 0;">${safeName} (${safeEmail})</td></tr>
           </table>
-          <div style="background:#2C2620;border:1px solid rgba(176,141,69,0.2);padding:16px;color:#ECE4D2;font-size:14px;line-height:1.6;white-space:pre-wrap;">${message}</div>
+          <div style="background:#2C2620;border:1px solid rgba(176,141,69,0.2);padding:16px;color:#ECE4D2;font-size:14px;line-height:1.6;white-space:pre-wrap;">${escapeHtml(message)}</div>
         </td></tr>
       </table>
     </div>`;
@@ -703,7 +775,7 @@ function welcomeEmailHtml(username) {
           <div style="text-align:center;margin-bottom:24px;">
             <div style="font-family:Georgia,serif;font-size:22px;letter-spacing:2px;text-transform:uppercase;color:#ECE4D2;font-weight:bold;">Clans vs Society</div>
           </div>
-          <h1 style="color:#DCCEA6;font-size:22px;text-align:center;margin:0 0 8px;">Welcome, ${username}!</h1>
+          <h1 style="color:#DCCEA6;font-size:22px;text-align:center;margin:0 0 8px;">Welcome, ${escapeHtml(username)}!</h1>
           <p style="color:#93897A;font-style:italic;text-align:center;font-size:15px;margin:0 0 28px;">Your name has been entered into the annals of the realm.</p>
 
           <p style="color:#ECE4D2;font-size:15px;line-height:1.6;margin:0 0 20px;">
@@ -781,7 +853,11 @@ passport.use(new GoogleStrategy({
         lastLoginAt: new Date(),
         lastSeenAt:  new Date(),
         googleId:   profile.id,
-        username:   profile.displayName,
+        // username is @unique but is never shown to players (they pick a
+        // characterName). Google display names aren't unique and can be empty,
+        // so new accounts get a stable internal id instead (B7). Existing
+        // accounts keep the username they already have.
+        username:   `g_${profile.id}`,
         googleName: profile.displayName         || null,
         email:      profile.emails?.[0]?.value  || null,
         avatar:     profile.photos?.[0]?.value  || null,
@@ -790,7 +866,7 @@ passport.use(new GoogleStrategy({
 
     if (isNewUser && user.email) {
       // Fire-and-forget — a slow or failing mail provider should never block login.
-      sendWelcomeEmail(user.email, user.username).catch(err =>
+      sendWelcomeEmail(user.email, user.googleName || 'lord').catch(err =>
         logError('Welcome email error:', err)
       );
     }
@@ -990,7 +1066,7 @@ app.get('/api/me', async (req, res) => {
   const { nextTickMs, fullMs } = energyTimers(stats, now);
 
   res.json({
-    username:        req.user.characterName || req.user.username,
+    username:        req.user.characterName || req.user.googleName || req.user.username,
     googleName:      req.user.googleName,
     email:           req.user.email,
     avatar:          req.user.avatar,
@@ -1900,11 +1976,7 @@ app.post('/api/inventory/use', validate(schemas.inventoryId), blockIfDetained, a
         await tx.stats.update({ where: { userId: req.user.id }, data: statsUpdate });
       }
 
-      if (inv.quantity - 1 <= 0) {
-        await tx.inventory.delete({ where: { id: inv.id } });
-      } else {
-        await tx.inventory.update({ where: { id: inv.id }, data: { quantity: { decrement: 1 } } });
-      }
+      await takeFromInventory(tx, inv.id, req.user.id, 1);
 
       return { itemName: inv.item.name, applied };
     });
@@ -1917,6 +1989,7 @@ app.post('/api/inventory/use', validate(schemas.inventoryId), blockIfDetained, a
   } catch (e) {
     if (e && e.code === 'NOT_FOUND')  return res.status(404).json({ error: 'Item not found in your inventory' });
     if (e && e.code === 'NOT_USABLE') return res.status(400).json({ error: 'That item cannot be used' });
+    if (e && e.code === 'NOT_ENOUGH') return res.status(404).json({ error: 'Item not found in your inventory' });
     logError('/api/inventory/use error:', e);
     res.status(500).json({ error: 'Something went wrong' });
   }
@@ -1974,6 +2047,19 @@ app.post('/api/shop/buy', validate(schemas.shopBuy), blockIfDetained, async (req
   }
 });
 
+// Removes qty from one inventory row, only if the row still holds that many.
+// The check and the decrement are one UPDATE, so parallel requests can't both
+// pass on the same stock (check-then-act). Empty rows are cleared. Throws
+// { code: 'NOT_ENOUGH' } (rolling back the caller's transaction) otherwise.
+async function takeFromInventory(tx, inventoryId, userId, qty) {
+  const taken = await tx.inventory.updateMany({
+    where: { id: inventoryId, userId, quantity: { gte: qty } },
+    data:  { quantity: { decrement: qty } },
+  });
+  if (taken.count !== 1) throw { code: 'NOT_ENOUGH' };
+  await tx.inventory.deleteMany({ where: { id: inventoryId, quantity: { lte: 0 } } });
+}
+
 app.post('/api/inventory/sell', validate(schemas.inventorySell), blockIfDetained, async (req, res) => {
   if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
   const { inventoryId, quantity } = req.body;
@@ -1986,18 +2072,15 @@ app.post('/api/inventory/sell', validate(schemas.inventorySell), blockIfDetained
         include: { item: true },
       });
       if (!inv) throw { code: 'NOT_FOUND' };
-      if (inv.quantity < qty) throw { code: 'NOT_ENOUGH' };
 
       // Vendors pay half base price — keeps buying then reselling a
       // consumable from a net gain, and gives junk drops real value.
       const unitValue = Math.max(1, Math.floor(inv.item.basePrice * 0.5));
       const totalValue = unitValue * qty;
 
-      if (inv.quantity - qty <= 0) {
-        await tx.inventory.delete({ where: { id: inv.id } });
-      } else {
-        await tx.inventory.update({ where: { id: inv.id }, data: { quantity: { decrement: qty } } });
-      }
+      // Take the items only if they're still there, in the same statement that
+      // checks it, so parallel sells of the same stack can't each be paid (B2).
+      await takeFromInventory(tx, inv.id, req.user.id, qty);
 
       await tx.stats.update({ where: { userId: req.user.id }, data: { gold: { increment: totalValue } } });
 
@@ -2178,39 +2261,49 @@ function raidCooldownLeft(stats, locationId, now = Date.now()) {
 // adds 5 energy per interval (capped at maxEnergy), and advances lastEnergyAt
 // by the exact time consumed so partial intervals carry over correctly.
 async function regenEnergy(userId) {
-  const stats = await prisma.stats.findUnique({
-    where:  { userId },
-    select: { energy: true, maxEnergy: true, lastEnergyAt: true },
-  });
-  if (!stats) return;
+  // Compare-and-set: the write only lands if energy and lastEnergyAt are still
+  // what we read. Without that, a spend that happened between our read and
+  // write would be overwritten by the stale absolute value, refunding it (B5).
+  // If something changed underneath, re-read and try again.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const stats = await prisma.stats.findUnique({
+      where:  { userId },
+      select: { energy: true, maxEnergy: true, lastEnergyAt: true },
+    });
+    if (!stats) return;
 
-  const now = new Date();
+    const now = new Date();
+    const unchanged = { userId, energy: stats.energy, lastEnergyAt: stats.lastEnergyAt };
 
-  // While full (or never started), keep the clock pinned to "now" so the first
-  // regen tick lands a full interval after energy is spent — no free instant tick.
-  if (stats.energy >= stats.maxEnergy || !stats.lastEnergyAt) {
-    await prisma.stats.update({ where: { userId }, data: { lastEnergyAt: now } });
-    return;
+    // While full (or never started), keep the clock pinned to "now" so the first
+    // regen tick lands a full interval after energy is spent — no free instant tick.
+    if (stats.energy >= stats.maxEnergy || !stats.lastEnergyAt) {
+      const r = await prisma.stats.updateMany({ where: unchanged, data: { lastEnergyAt: now } });
+      if (r.count === 1) return;
+      continue;
+    }
+
+    const lastAt    = stats.lastEnergyAt;
+    const elapsed   = now - lastAt;
+    const intervals = Math.floor(elapsed / ENERGY_REGEN_INTERVAL_MS);
+
+    if (intervals === 0) return; // not enough time has passed yet
+
+    const gained    = intervals * ENERGY_REGEN_AMOUNT;
+    const newEnergy = Math.min(stats.energy + gained, stats.maxEnergy);
+    // Advance lastEnergyAt by exactly the intervals consumed — preserves leftover time.
+    // If this tick filled the bar, restart the clock from now instead.
+    const newLastAt = newEnergy >= stats.maxEnergy
+      ? now
+      : new Date(lastAt.getTime() + intervals * ENERGY_REGEN_INTERVAL_MS);
+
+    const r = await prisma.stats.updateMany({
+      where: unchanged,
+      data:  { energy: newEnergy, lastEnergyAt: newLastAt },
+    });
+    if (r.count === 1) return;
   }
-
-  const lastAt    = stats.lastEnergyAt;
-  const elapsed   = now - lastAt;
-  const intervals = Math.floor(elapsed / ENERGY_REGEN_INTERVAL_MS);
-
-  if (intervals === 0) return; // not enough time has passed yet
-
-  const gained    = intervals * ENERGY_REGEN_AMOUNT;
-  const newEnergy = Math.min(stats.energy + gained, stats.maxEnergy);
-  // Advance lastEnergyAt by exactly the intervals consumed — preserves leftover time.
-  // If this tick filled the bar, restart the clock from now instead.
-  const newLastAt = newEnergy >= stats.maxEnergy
-    ? now
-    : new Date(lastAt.getTime() + intervals * ENERGY_REGEN_INTERVAL_MS);
-
-  await prisma.stats.update({
-    where: { userId },
-    data:  { energy: newEnergy, lastEnergyAt: newLastAt },
-  });
+  // Still contended after 3 tries: skip; the regen is picked up on the next call.
 }
 
 // Countdown info for the UI: ms until the next +N tick and until the bar is full.
@@ -3059,7 +3152,7 @@ app.post('/api/feedback', validate(schemas.feedback), async (req, res) => {
   const result = await sendFeedbackEmail({
     category,
     message,
-    username: req.user.characterName || req.user.username,
+    username: req.user.characterName || req.user.googleName || req.user.username,
     email: req.user.email,
   });
 
@@ -3151,11 +3244,9 @@ app.post('/api/wagon/build', blockIfDetained, async (req, res) => {
       for (const req_ of nextTier.materials) {
         const item = await tx.item.findFirst({ where: { name: req_.itemName } });
         const inv = await tx.inventory.findFirst({ where: { userId: req.user.id, itemId: item.id } });
-        if (inv.quantity - req_.qty <= 0) {
-          await tx.inventory.delete({ where: { id: inv.id } });
-        } else {
-          await tx.inventory.update({ where: { id: inv.id }, data: { quantity: { decrement: req_.qty } } });
-        }
+        if (!inv) throw { code: 'NOT_ENOUGH', itemName: req_.itemName };
+        try { await takeFromInventory(tx, inv.id, req.user.id, req_.qty); }
+        catch (e) { throw e?.code === 'NOT_ENOUGH' ? { code: 'NOT_ENOUGH', itemName: req_.itemName } : e; }
       }
 
       await tx.stats.update({
@@ -3730,6 +3821,21 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
 admin.registerAnnouncementRoute(app, { prisma, logError });
 admin.registerAdminRoutes(app, { prisma, logError, validate, CLASSES });
 admin.startBackgroundJobs({ prisma, logError });
+
+// ─── Last-resort error handler (B11) ──────────────────────────────────────────
+// Anything a route didn't catch (a thrown error or rejected promise — Express 5
+// forwards both) ends up here: it's logged to ErrorLog and the player gets a
+// plain JSON 500, never a stack trace. Bad request bodies get their 4xx.
+app.use((err, req, res, next) => {
+  const status = err?.status || err?.statusCode;
+  if (status >= 400 && status < 500) { // body-parser: bad JSON, body too large…
+    if (!res.headersSent) res.status(status).json({ error: 'Malformed request' });
+    return;
+  }
+  logError(`Unhandled error on ${req.method} ${req.originalUrl}:`, err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: 'Something went wrong' });
+});
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, '0.0.0.0', () => {

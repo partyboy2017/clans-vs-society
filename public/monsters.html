@@ -368,6 +368,12 @@
         });
 
         let victoryText = `You have slain the ${data.monsterName}.`;
+        const rewardPct = Number(data.rewardPct);
+        if(rewardPct > 0 && rewardPct < 100){
+          const weak = `Weak foe — rewards reduced to ${rewardPct}%.${Number(data.dropPct) < 100 ? ' Lower chance of drops.' : ''}`;
+          addLog(weak);
+          victoryText += ` ${weak}`;
+        }
         if(data.talePrice > 0){
           const tale = `Word spreads. The crowd pays the tale-price: +${data.talePrice} gold.`;
           addLog(`<span class="gold-gain">${tale}</span>`);

@@ -215,7 +215,7 @@ const SKILL_TREES = {
       cost:     4,
       requires: 'WARRIOR_1',
       type:     'active',
-      desc:     'Slam your shield into the enemy for 15 damage and a brief stun. Costs 15 energy.',
+      desc:     'Slam your shield into the enemy for 15 + Strength damage and a brief stun. Costs 15 energy.',
     },
     {
       key:      'WARRIOR_3',
@@ -417,9 +417,9 @@ const RAID_LOCATION_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes per location
 // energy, applies its effect, then the monster takes its normal turn.
 // Numbers come from the skill descriptions / the old /api/action/skill route.
 //   energy   — energy spent (flat, as stated in the skill's desc)
-//   damage   — flat damage to the monster (ignores monster defense)
-//   damageMin/damageMax — random flat damage range
-//   heal     — HP restored to the player (capped at maxHealth)
+//   damage   — base damage (D-012 C: + the lord's scaling stat − monster defense, min 1)
+//   damageMin/damageMax — random base damage range (same scaling as above)
+//   heal     — HP restored to the player (capped at maxHealth); flat, never scaled
 //   stun     — monster skips its retaliation this turn
 //   killGoldMult — gold reward multiplier if this skill lands the killing blow
 //   winBonusGoldMin/Max — extra gold added if the fight is won
@@ -432,6 +432,51 @@ const COMBAT_SKILLS = {
   CLERIC_2:      { energy: 20, heal: 40 },                        // Holy Light
   BARD_2:        { energy: 10, winBonusGoldMin: 25, winBonusGoldMax: 50 },      // Ballad of Greed
 };
+
+// D-012 C: damage skills scale with the lord's main stat for that skill.
+// Damage = base + stat − monster defense, at least SKILL_MIN_DAMAGE.
+// (Normal attacks stay strength + 0–9 − defense, min 1.)
+const SKILL_MIN_DAMAGE = 1;
+const SKILL_SCALING = {
+  WARRIOR_2:     'strength',      // Shield Bash
+  RANGER_2:      'strength',      // Ambush
+  MAGICIAN_2:    'intelligence',  // Fireball
+  NECROMANCER_2: 'intelligence',  // Soul Drain (damage only; heal stays flat)
+  SHADOWBLADE_2: 'dexterity',     // Backstab (base stays a 20–49 roll)
+};
+for (const [k, stat] of Object.entries(SKILL_SCALING)) COMBAT_SKILLS[k].scaleStat = stat;
+
+// Damage a combat skill deals this turn (0 for skills with no damage).
+function combatSkillDamage(fx, stats, monsterDefense) {
+  let base = 0;
+  if (fx.damage)    base = fx.damage;
+  if (fx.damageMax) base = fx.damageMin + Math.floor(Math.random() * (fx.damageMax - fx.damageMin + 1));
+  if (base <= 0) return 0;
+  const stat = fx.scaleStat ? (Number(stats[fx.scaleStat]) || 0) : 0;
+  return Math.max(SKILL_MIN_DAMAGE, base + stat - (Number(monsterDefense) || 0));
+}
+
+// Weak foes give less (anti-farming). gap = lord level − monster level.
+// Tiers are checked top-down; the first whose minGap is met applies.
+// rewardPct cuts the fight's gold and XP (skill gold too), dropPct scales
+// every loot drop chance. Rounded down, at least 1 gold and 1 XP on a win.
+const WEAK_FOE_TIERS = [
+  { minGap: 11, rewardPct: 10, dropPct: 50 },   // dropPct: D-032 default
+  { minGap: 6,  rewardPct: 50, dropPct: 100 },
+];
+const FULL_REWARD = { rewardPct: 100, dropPct: 100 };
+function weakFoeRule(lordLevel, monsterLevel) {
+  const gap = (Number(lordLevel) || 0) - (Number(monsterLevel) || 0);
+  const tier = WEAK_FOE_TIERS.find(t => gap >= t.minGap) || FULL_REWARD;
+  return { gap, rewardPct: tier.rewardPct, dropPct: tier.dropPct };
+}
+function weakFoeLine(pct) {
+  return `Weak foe — rewards reduced to ${pct}%.`;
+}
+function scaleReward(amount, pct) {
+  if (pct >= 100) return amount;
+  return Math.max(1, Math.floor(amount * pct / 100));
+}
 
 // ─── Helper: find a skill definition by its key across all trees ──────────────
 function getSkillByKey(key) {
@@ -3548,6 +3593,10 @@ app.get('/api/wiki', async (req, res) => {
         talePriceChancePct:       TALE_PRICE_CHANCE_PCT,
         talePriceBonusPct:        TALE_PRICE_BONUS_PCT,
       },
+      weakFoe: {
+        tiers: WEAK_FOE_TIERS.map(t => ({ minGap: t.minGap, rewardPct: t.rewardPct, dropPct: t.dropPct })),
+      },
+      skillScaling: { minDamage: SKILL_MIN_DAMAGE },
     };
 
     res.json({ classes, skills, zones, raidLocations, items, mechanics });
@@ -3748,9 +3797,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
         usedSkills  = [...usedSkills, skillKey];
 
         const entry = { actor: 'player', action: 'skill', skillKey, skillName: skill.name, energyCost: skillFx.energy, amount: 0, heal: 0 };
-        let dmg = 0;
-        if (skillFx.damage)    dmg = skillFx.damage;
-        if (skillFx.damageMax) dmg = skillFx.damageMin + Math.floor(Math.random() * (skillFx.damageMax - skillFx.damageMin + 1));
+        const dmg = combatSkillDamage(skillFx, stats, session.monsterDefense);
         if (dmg > 0) {
           monsterHealth = Math.max(0, monsterHealth - dmg);
           entry.amount  = dmg;
@@ -3769,13 +3816,16 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
 
       // Check for victory before the monster retaliates
       if (monsterHealth <= 0) {
-        let goldReward = 10 + session.monsterLevel * 4 + Math.floor(Math.random() * 10);
+        // Weak foes give less (gap = lord level − monster level).
+        const weak = weakFoeRule(stats.level, session.monsterLevel);
+        let goldReward = scaleReward(10 + session.monsterLevel * 4 + Math.floor(Math.random() * 10), weak.rewardPct);
         const baseGold = goldReward;
-        // Tale-price is worked out on the base fight gold, before skill gold.
+        // Tale-price is worked out on the (reduced) base fight gold, before skill gold.
         const talePrice = rollTalePrice(req.user.characterClass, goldReward);
-        const xpReward = applyXpBonus(8 + session.monsterLevel * 3, xpPct);
+        const xpReward = applyXpBonus(scaleReward(8 + session.monsterLevel * 3, weak.rewardPct), xpPct);
 
-        // Skill gold effects (only ever on a won fight).
+        // Skill gold effects (only ever on a won fight). Backstab doubles the
+        // already-reduced base; Ballad's flat bonus gets the same cut.
         const skillBonuses = [];
         if (skillKilled && skillFx.killGoldMult) {
           const extra = goldReward * (skillFx.killGoldMult - 1);
@@ -3785,7 +3835,8 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
         for (const k of usedSkills) {
           const fx = COMBAT_SKILLS[k];
           if (fx && fx.winBonusGoldMax) {
-            const extra = fx.winBonusGoldMin + Math.floor(Math.random() * (fx.winBonusGoldMax - fx.winBonusGoldMin + 1));
+            const rolled = fx.winBonusGoldMin + Math.floor(Math.random() * (fx.winBonusGoldMax - fx.winBonusGoldMin + 1));
+            const extra = scaleReward(rolled, weak.rewardPct);
             goldReward += extra;
             skillBonuses.push({ skillKey: k, skillName: getSkillByKey(k)?.name || k, gold: extra });
           }
@@ -3804,7 +3855,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
         const table = LOOT_TABLES[session.monsterName];
         if (table) {
           for (const entry of table) {
-            if (Math.random() < entry.chance) {
+            if (Math.random() < entry.chance * weak.dropPct / 100) {
               const item = await tx.item.findFirst({ where: { name: entry.itemName } });
               if (!item) continue; // item not seeded yet — skip rather than crash
               const existing = await tx.inventory.findFirst({ where: { userId: req.user.id, itemId: item.id } });
@@ -3820,7 +3871,8 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
 
         await tx.combatSession.delete({ where: { userId: req.user.id } });
 
-        return { won: true, log, goldReward, talePrice, xpReward, drops, skillBonuses, energySpent, monsterName: session.monsterName };
+        return { won: true, log, goldReward, talePrice, xpReward, drops, skillBonuses, energySpent, monsterName: session.monsterName,
+                 rewardPct: weak.rewardPct, dropPct: weak.dropPct };
       }
 
       // Monster's turn (skipped if stunned by Shield Bash)
@@ -3870,6 +3922,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       if (result.skillBonuses && result.skillBonuses.length) {
         msg += ` (Skill bonus: ${result.skillBonuses.map(b => `${b.skillName} +${b.gold} gold`).join(', ')}.)`;
       }
+      if (result.rewardPct < 100) msg += ` ${weakFoeLine(result.rewardPct)}`;
       if (result.talePrice) msg += ` ${talePriceLine(result.talePrice)}`;
       if (result.drops && result.drops.length) {
         msg += ` Found: ${result.drops.map(d => `${d.qty}x ${d.name}`).join(', ')}.`;

@@ -3206,10 +3206,15 @@ const COMBAT_DEFEAT_HEALTH = 10;
 // monsters spawn at most this many levels above the player (still within the
 // zone's own range), so a new lord isn't thrown at a level-10 wolf.
 const MONSTER_LEVEL_LEAD = 3;
+// D-033: monsters never spawn more than this many levels below the lord
+// (still within the zone's own range), so a lord's own zone doesn't fill up
+// with weak foes whose rewards are cut.
+const MONSTER_LEVEL_TRAIL = 5;
 
 function monsterLevelRange(zone, playerLevel) {
   const max = Math.min(zone.levelMax, Math.max(zone.levelMin, playerLevel + MONSTER_LEVEL_LEAD));
-  return { min: zone.levelMin, max };
+  const min = Math.min(max, Math.max(zone.levelMin, playerLevel - MONSTER_LEVEL_TRAIL));
+  return { min, max };
 }
 
 function scaleMonster(template, level) {

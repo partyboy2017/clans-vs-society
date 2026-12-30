@@ -427,7 +427,7 @@ const COMBAT_SKILLS = {
   WARRIOR_2:     { energy: 15, damage: 15, stun: true },          // Shield Bash
   RANGER_2:      { energy: 18, damage: 25 },                      // Ambush
   MAGICIAN_2:    { energy: 12, damage: 35 },                      // Fireball
-  NECROMANCER_2: { energy: 20, heal: 25 },                        // Soul Drain
+  NECROMANCER_2: { energy: 20, damage: 25, heal: 25 },            // Soul Drain (D-011 B)
   SHADOWBLADE_2: { energy: 15, damageMin: 20, damageMax: 49, killGoldMult: 2 }, // Backstab
   CLERIC_2:      { energy: 20, heal: 40 },                        // Holy Light
   BARD_2:        { energy: 10, winBonusGoldMin: 25, winBonusGoldMax: 50 },      // Ballad of Greed

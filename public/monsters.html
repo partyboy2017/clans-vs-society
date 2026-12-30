@@ -326,9 +326,11 @@
         } else if(entry.actor === 'player' && entry.action === 'skill'){
           const parts = [];
           if(entry.amount > 0) parts.push(`hits for <span class="gain">${entry.amount} damage</span>`);
-          if(entry.heal > 0)   parts.push(`heals you for <span class="gain">${entry.heal} HP</span>`);
+          if(entry.heal > 0)   parts.push(`restores <span class="gain">${entry.heal} HP</span>`);
           if(entry.stun)       parts.push(`stuns the ${currentSession.monsterName}`);
-          addLog(`${entry.skillName} ${parts.length ? parts.join(', ') : 'is used'}. <span class="loss">−${entry.energyCost} energy</span>`);
+          // "A", "A and B", "A, B and C" — e.g. "Soul Drain hits for 25 damage and restores 25 HP."
+          const said = parts.length > 1 ? parts.slice(0, -1).join(', ') + ' and ' + parts[parts.length - 1] : parts[0];
+          addLog(`${entry.skillName} ${said || 'is used'}. <span class="loss">−${entry.energyCost} energy</span>`);
         } else if(entry.actor === 'monster' && entry.action === 'stunned'){
           addLog(`The ${currentSession.monsterName} is stunned and does not strike.`);
         } else if(entry.actor === 'monster'){

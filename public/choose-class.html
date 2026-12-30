@@ -329,14 +329,17 @@ const CLASS_ICONS = {
   </svg>`,
 };
 
+// Stat arrows mirror CLASSES[*].baseStats in server.js, one rule for every class:
+//   ↑↑↑ = +10 or more, ↑↑ = +5 to +9, ↑ = +1 to +4, ↓ = below zero.
+// HP / EN bonuses are shown as exact numbers. Keep in sync with server.js.
 const CLASS_ALL_PILLS = {
   WARRIOR:     ['STR ↑↑', 'DEF ↑↑', '+40 HP', 'Per level: STR+1, HP+10'],
   RANGER:      ['SPD ↑↑', 'DEX ↑↑', '+20 EN', 'Per level: SPD+1, DEX+1'],
   MAGICIAN:    ['INT ↑↑↑', '−20 HP', 'EN cost −25%', 'Per level: INT+1'],
   NECROMANCER: ['INT ↑↑', 'DEF ↑↑', '+20 HP', 'Infirmary −15%', 'Per level: INT+1, DEF+1'],
-  SHADOWBLADE: ['STR ↑↑', 'SPD ↑↑', 'DEX ↑↑', 'Per level: STR+1, SPD+1'],
+  SHADOWBLADE: ['STR ↑', 'SPD ↑↑', 'DEX ↑', 'Per level: STR+1, SPD+1'],
   CLERIC:      ['INT ↑↑', 'DEF ↑↑', '+30 HP', 'Rest costs 15 gold', 'Per level: INT+1, DEF+1, HP+5'],
-  BARD:        ['DEX ↑↑', 'INT ↑↑', '+10 EN', 'Tale-price 10%', 'Per level: DEX+1, INT+1'],
+  BARD:        ['DEX ↑↑', 'SPD ↑', 'INT ↑', '+10 EN', 'Tale-price 10%', 'Per level: DEX+1, INT+1'],
 };
 
 let selectedClass = null;

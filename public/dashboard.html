@@ -680,7 +680,11 @@
         classBadge.textContent = data.classLabel;
         classBadge.style.display = 'inline-block';
       }
-      document.getElementById('level-line').textContent = `Level ${data.stats.level} — ${data.stats.xp} XP earned`;
+      const atCap = !!data.atLevelCap;
+      const bankedXp = Number(data.stats.xp || 0).toLocaleString('en-US');
+      document.getElementById('level-line').textContent = atCap
+        ? `Level ${data.stats.level} — max level`
+        : `Level ${data.stats.level} — ${data.stats.xp} XP earned`;
 
       updateStatusBanners(data.stats);
 
@@ -697,11 +701,18 @@
       document.getElementById('en-text').textContent = `${data.stats.energy} / ${data.stats.maxEnergy}`;
 
       // XP
-      const xpNeeded = data.stats.level * 100;
-      const xpPct = Math.min(Math.round((data.stats.xp / xpNeeded) * 100), 100);
-      document.getElementById('xp-bar').style.width = xpPct + '%';
-      document.getElementById('xp-val').textContent = xpPct + '%';
-      document.getElementById('xp-text').textContent = `Level ${data.stats.level} — ${data.stats.xp}/${xpNeeded} XP`;
+      // D-034: at the level cap XP is banked; show it instead of a progress bar.
+      if (atCap) {
+        document.getElementById('xp-bar').style.width = '100%';
+        document.getElementById('xp-val').textContent = 'Max';
+        document.getElementById('xp-text').textContent = `Level ${data.stats.level} — max. Banked XP: ${bankedXp}`;
+      } else {
+        const xpNeeded = data.stats.level * 100;
+        const xpPct = Math.min(Math.round((data.stats.xp / xpNeeded) * 100), 100);
+        document.getElementById('xp-bar').style.width = xpPct + '%';
+        document.getElementById('xp-val').textContent = xpPct + '%';
+        document.getElementById('xp-text').textContent = `Level ${data.stats.level} — ${data.stats.xp}/${xpNeeded} XP`;
+      }
 
       // Combat stats
       document.getElementById('stat-strength').textContent = data.stats.strength;
@@ -801,8 +812,9 @@
         const banner = document.getElementById('levelup-banner');
         document.getElementById('levelup-title').textContent = `You have reached Level ${data.newLevel}!`;
         banner.classList.add('show');
-        addLog(`<span class="levelup">⚔ Level ${data.newLevel} achieved! You have been granted 3 stat points.</span>`);
-        showToast(`Level ${data.newLevel}! 3 stat points awarded.`, true);
+        const pts = data.statPointsGained || 3;
+        addLog(`<span class="levelup">⚔ Level ${data.newLevel} achieved! You have been granted ${pts} stat points.</span>`);
+        showToast(`Level ${data.newLevel}! ${pts} stat points awarded.`, true);
         setTimeout(() => banner.classList.remove('show'), 6000);
       }
 

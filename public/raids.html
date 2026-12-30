@@ -370,7 +370,7 @@
     }
 
     if(data.leveledUp){
-      addLog(`<span class="levelup">⚔ Level ${data.newLevel} achieved! 3 stat points awarded.</span>`);
+      addLog(`<span class="levelup">⚔ ${levelUpText(data)}</span>`);
     }
 
     await loadStatus();
@@ -406,7 +406,7 @@
     }
 
     if(data.leveledUp){
-      addLog(`<span class="levelup">⚔ Level ${data.newLevel} achieved! 3 stat points awarded.</span>`);
+      addLog(`<span class="levelup">⚔ ${levelUpText(data)}</span>`);
     }
 
     await loadStatus();

@@ -7,7 +7,8 @@
    Log:             #log-list  (optional #log-placeholder entry)
    Health bar:      #hp-bar #hp-pct #hp-text
    Energy bar:      #en-bar #en-pct #en-text
-   XP bar:          #xp-bar #xp-pct #xp-text   (optional)
+   XP bar:          #xp-bar #xp-pct #xp-text   (optional; pass levelCap
+                     from /api/me so the cap shows "Max level")
    Status banners:  #jail-banner #jail-timer
                      #hospital-banner #hospital-timer
    Modal:           #modal-overlay #modal-icon #modal-title
@@ -51,7 +52,7 @@ function addLog(html) {
 }
 
 /* ---------- Resource bars (HP / Energy / XP) ---------- */
-function updateResourceBars(stats) {
+function updateResourceBars(stats, levelCap) {
   const set = (barId, pctId, textId, val, max, textFn) => {
     const bar = document.getElementById(barId);
     const pct = document.getElementById(pctId);
@@ -67,10 +68,30 @@ function updateResourceBars(stats) {
   set('en-bar', 'en-pct', 'en-text', stats.energy, stats.maxEnergy);
 
   if (typeof stats.level === 'number') {
-    const xpNeeded = stats.level * 100;
-    set('xp-bar', 'xp-pct', 'xp-text', stats.xp, xpNeeded,
-      () => `Level ${stats.level} — ${stats.xp}/${xpNeeded} XP`);
+    if (typeof levelCap === 'number') _levelCap = levelCap;
+    if (_levelCap && stats.level >= _levelCap) {
+      // D-034: at the cap there is no next level; XP is banked for when it rises.
+      set('xp-bar', 'xp-pct', 'xp-text', 1, 1, () => xpCapText(stats.level, stats.xp));
+      const pct = document.getElementById('xp-pct');
+      if (pct) pct.textContent = 'Max';
+    } else {
+      const xpNeeded = stats.level * 100;
+      set('xp-bar', 'xp-pct', 'xp-text', stats.xp, xpNeeded,
+        () => `Level ${stats.level} — ${stats.xp}/${xpNeeded} XP`);
+    }
   }
+}
+
+// Level cap from /api/me (levelCap). Remembered so later calls without it
+// still show "Max level" correctly.
+let _levelCap = null;
+function xpCapText(level, xp) {
+  return `Level ${level} — max. Banked XP: ${Number(xp || 0).toLocaleString('en-US')}`;
+}
+// Stat points line for a level-up response (several levels can come at once).
+function levelUpText(data) {
+  const pts = data.statPointsGained || 3;
+  return `Level ${data.newLevel} achieved! ${pts} stat points awarded.`;
 }
 
 /* ---------- Jail / hospital countdown banners ---------- */

@@ -1127,6 +1127,8 @@ app.get('/api/me', async (req, res) => {
     createdAt:       req.user.createdAt,
     isAdmin:         !!req.user.isAdmin,
     stats,
+    levelCap:        LEVEL_CAP,
+    atLevelCap:      !!stats && stats.level >= LEVEL_CAP,
     restCooldownMs,
     restCooldownTotalMs: REST_COOLDOWN_MS,
     restGoldCost:    req.user.characterClass === 'CLERIC' ? 15 : 30,
@@ -1507,48 +1509,72 @@ function logActivity(userId, category, message) {
     .catch(err => logError('logActivity error:', err));
 }
 
+// D-034: the level cap. This is the ONLY place to change when the cap rises
+// (planned: 200). XP earned at the cap is kept in Stats.xp ("banked"); once the
+// cap is raised, the next checkLevelUp spends the banked XP level by level.
+const LEVEL_CAP = 50;
+
+// XP needed to go from `level` to `level + 1`.
+const xpToNextLevel = level => level * 100;
+
+// Applies every level the player has earned (B17: no longer one per call),
+// stopping at LEVEL_CAP. Each level is its own guarded update + LevelUp row in
+// one transaction, so each level gets its full rewards and analytics row.
+// The WHERE clause pins the current level: if two requests race, only one
+// update per level wins; the loser stops and the winner carries on.
 async function checkLevelUp(userId) {
-  const user  = await prisma.user.findUnique({ where: { id: userId } });
-  const stats = await prisma.stats.findUnique({ where: { userId } });
-  const xpNeeded = stats.level * 100;
-
-  if (stats.xp < xpNeeded) return { leveledUp: false };
-
-  const cls      = user.characterClass ? CLASSES[user.characterClass] : {};
+  const user     = await prisma.user.findUnique({ where: { id: userId } });
+  const cls      = user && user.characterClass ? CLASSES[user.characterClass] : {};
   const perLevel = cls.perLevel || {};
-  const newLevel     = stats.level + 1;
-  const newXp        = stats.xp - xpNeeded;
-  const newMaxHealth = stats.maxHealth + 20 + (perLevel.maxHealth || 0);
-  const newMaxEnergy = stats.maxEnergy + 10;
 
-  // Guard with the current level in the WHERE clause so that if two concurrent
-  // requests both see enough XP, only one UPDATE wins (the other matches 0 rows).
-  const result = await prisma.$transaction(async (tx) => {
-    const r = await tx.stats.updateMany({
-      where: { userId, level: stats.level, xp: { gte: xpNeeded } },
-      data: {
-        level:        newLevel,
-        xp:           newXp,
-        maxHealth:    newMaxHealth,
-        health:       newMaxHealth,
-        maxEnergy:    newMaxEnergy,
-        energy:       newMaxEnergy,
-        statPoints:   { increment: 3 },
-        strength:     { increment: perLevel.strength     || 0 },
-        defense:      { increment: perLevel.defense      || 0 },
-        speed:        { increment: perLevel.speed        || 0 },
-        dexterity:    { increment: perLevel.dexterity    || 0 },
-        intelligence: { increment: perLevel.intelligence || 0 },
-      },
+  let levelsGained = 0, newLevel = null, statPoints = null;
+  // Bounded: a player can never gain more than LEVEL_CAP levels in one call.
+  for (let i = 0; i < LEVEL_CAP; i++) {
+    const stats = await prisma.stats.findUnique({ where: { userId } });
+    if (!stats || stats.level >= LEVEL_CAP) break;
+    const xpNeeded = xpToNextLevel(stats.level);
+    if (stats.xp < xpNeeded) break;
+
+    const nextLevel    = stats.level + 1;
+    const newMaxHealth = stats.maxHealth + 20 + (perLevel.maxHealth || 0);
+    const newMaxEnergy = stats.maxEnergy + 10;
+
+    const r = await prisma.$transaction(async (tx) => {
+      const u = await tx.stats.updateMany({
+        where: { userId, level: stats.level, xp: { gte: xpNeeded } },
+        data: {
+          level:        nextLevel,
+          xp:           { decrement: xpNeeded },
+          maxHealth:    newMaxHealth,
+          health:       newMaxHealth,
+          maxEnergy:    newMaxEnergy,
+          energy:       newMaxEnergy,
+          statPoints:   { increment: 3 },
+          strength:     { increment: perLevel.strength     || 0 },
+          defense:      { increment: perLevel.defense      || 0 },
+          speed:        { increment: perLevel.speed        || 0 },
+          dexterity:    { increment: perLevel.dexterity    || 0 },
+          intelligence: { increment: perLevel.intelligence || 0 },
+        },
+      });
+      // Level history for the admin analytics (same transaction as the level-up).
+      if (u.count > 0) await recordLevelUp(tx, userId, nextLevel, user.createdAt);
+      return u;
     });
-    // Level history for the admin analytics (same transaction as the level-up).
-    if (r.count > 0) await recordLevelUp(tx, userId, newLevel, user.createdAt);
-    return r;
-  });
 
-  if (result.count === 0) return { leveledUp: false }; // another concurrent request won the race
-  logActivity(userId, 'level', `Reached Level ${newLevel}! +3 stat points awarded.`);
-  return { leveledUp: true, newLevel, statPoints: stats.statPoints + 3 };
+    if (r.count === 0) break; // another concurrent request took this level
+    levelsGained++;
+    newLevel   = nextLevel;
+    statPoints = stats.statPoints + 3;
+    logActivity(userId, 'level', `Reached Level ${nextLevel}! +3 stat points awarded.`);
+  }
+
+  if (levelsGained === 0) return { leveledUp: false };
+  return {
+    leveledUp: true, newLevel, levelsGained, statPoints,
+    statPointsGained: levelsGained * 3,
+    atLevelCap: newLevel >= LEVEL_CAP,
+  };
 }
 
 // ─── API: spend stat points ───────────────────────────────────────────────────
@@ -3577,6 +3603,8 @@ app.get('/api/wiki', async (req, res) => {
     const items = await prisma.item.findMany({ orderBy: [{ type: 'asc' }, { basePrice: 'asc' }] });
 
     const mechanics = {
+      levelCap:     LEVEL_CAP,
+      xpPerLevel:   xpToNextLevel(1), // XP for the next level = level x this
       energyRegen:  { amount: ENERGY_REGEN_AMOUNT, intervalMinutes: ENERGY_REGEN_INTERVAL_MS / 60000 },
       trainingCooldownMinutes: TRAINING_COOLDOWN_MS / 60000,
       restCooldownMinutes: REST_COOLDOWN_MS / 60000,

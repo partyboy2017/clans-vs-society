@@ -390,7 +390,7 @@
 
         showModal('⚔', 'Victory!', victoryText, modalStats);
         if(data.leveledUp){
-          addLog(`<span class="levelup">⚔ Level ${data.newLevel} achieved! 3 stat points awarded.</span>`);
+          addLog(`<span class="levelup">⚔ ${levelUpText(data)}</span>`);
         }
         await loadPlayer();
         showZoneSelectView();
@@ -428,7 +428,7 @@
     const data = await res.json();
     myStats = data.stats;
     document.getElementById('player-name').textContent = data.username;
-    updateResourceBars(myStats);
+    updateResourceBars(myStats, data.levelCap);
 
     isRestricted = myStats.inJail || myStats.inHospital;
 

@@ -7,6 +7,7 @@ const passport = require('passport');
 const GoogleStrategy = require('passport-google-oauth20').Strategy;
 const { PrismaClient } = require('@prisma/client');
 const admin = require('./admin');
+const { recordGold, recordLevelUp } = require('./analytics');
 
 const app = express();
 const prisma = new PrismaClient();
@@ -1182,6 +1183,7 @@ app.post('/api/choose-class', validate(schemas.chooseClass), async (req, res) =>
         update: startingStats,
         create: { userId: req.user.id, ...startingStats },
       }),
+      recordGold(prisma, req.user.id, startingStats.gold, 'signup', `class:${characterClass}`),
     ]);
 
     // Refresh the session so req.user.characterClass is set before the
@@ -1314,18 +1316,22 @@ app.post('/api/action/rest', blockIfDetained, async (req, res) => {
     // the WHERE so two concurrent requests can't both rest.
     const now    = new Date();
     const cutoff = new Date(now.getTime() - REST_COOLDOWN_MS);
-    const deducted = await prisma.stats.updateMany({
-      where: {
-        userId:            req.user.id,
-        gold:              { gte: goldCost },
-        travelDestination: null,
-        OR: [{ lastRestAt: null }, { lastRestAt: { lte: cutoff } }],
-      },
-      data: {
-        gold:       { decrement: goldCost },
-        health:     restoredHealth,
-        lastRestAt: now,
-      },
+    const deducted = await prisma.$transaction(async (tx) => {
+      const r = await tx.stats.updateMany({
+        where: {
+          userId:            req.user.id,
+          gold:              { gte: goldCost },
+          travelDestination: null,
+          OR: [{ lastRestAt: null }, { lastRestAt: { lte: cutoff } }],
+        },
+        data: {
+          gold:       { decrement: goldCost },
+          health:     restoredHealth,
+          lastRestAt: now,
+        },
+      });
+      if (r.count > 0) await recordGold(tx, req.user.id, -goldCost, 'rest');
+      return r;
     });
 
     if (deducted.count === 0) {
@@ -1476,22 +1482,27 @@ async function checkLevelUp(userId) {
 
   // Guard with the current level in the WHERE clause so that if two concurrent
   // requests both see enough XP, only one UPDATE wins (the other matches 0 rows).
-  const result = await prisma.stats.updateMany({
-    where: { userId, level: stats.level, xp: { gte: xpNeeded } },
-    data: {
-      level:        newLevel,
-      xp:           newXp,
-      maxHealth:    newMaxHealth,
-      health:       newMaxHealth,
-      maxEnergy:    newMaxEnergy,
-      energy:       newMaxEnergy,
-      statPoints:   { increment: 3 },
-      strength:     { increment: perLevel.strength     || 0 },
-      defense:      { increment: perLevel.defense      || 0 },
-      speed:        { increment: perLevel.speed        || 0 },
-      dexterity:    { increment: perLevel.dexterity    || 0 },
-      intelligence: { increment: perLevel.intelligence || 0 },
-    },
+  const result = await prisma.$transaction(async (tx) => {
+    const r = await tx.stats.updateMany({
+      where: { userId, level: stats.level, xp: { gte: xpNeeded } },
+      data: {
+        level:        newLevel,
+        xp:           newXp,
+        maxHealth:    newMaxHealth,
+        health:       newMaxHealth,
+        maxEnergy:    newMaxEnergy,
+        energy:       newMaxEnergy,
+        statPoints:   { increment: 3 },
+        strength:     { increment: perLevel.strength     || 0 },
+        defense:      { increment: perLevel.defense      || 0 },
+        speed:        { increment: perLevel.speed        || 0 },
+        dexterity:    { increment: perLevel.dexterity    || 0 },
+        intelligence: { increment: perLevel.intelligence || 0 },
+      },
+    });
+    // Level history for the admin analytics (same transaction as the level-up).
+    if (r.count > 0) await recordLevelUp(tx, userId, newLevel, user.createdAt);
+    return r;
   });
 
   if (result.count === 0) return { leveledUp: false }; // another concurrent request won the race
@@ -1615,7 +1626,7 @@ app.post('/api/house/create', validate(schemas.houseCreate), blockIfDetained, as
       // Founding a house withdraws any request to join another one.
       await tx.houseJoinRequest.deleteMany({ where: { userId: req.user.id } });
 
-      return tx.house.create({
+      const created = await tx.house.create({
         data: {
           name,
           motto:   motto || 'Strength through unity.',
@@ -1623,6 +1634,8 @@ app.post('/api/house/create', validate(schemas.houseCreate), blockIfDetained, as
           members: { create: { userId: req.user.id, rank: 'Lord' } },
         },
       });
+      await recordGold(tx, req.user.id, -500, 'house_create', `house:${created.id}`);
+      return created;
     });
     res.json({ ok: true, house });
   } catch (e) {
@@ -1715,7 +1728,10 @@ app.post('/api/house/leave', async (req, res) => {
       });
       if (rest.length === 0) {
         await tx.house.delete({ where: { id: house.id } }); // join requests cascade
-        if (house.gold > 0) await tx.stats.update({ where: { userId: req.user.id }, data: { gold: { increment: house.gold } } });
+        if (house.gold > 0) {
+          await tx.stats.update({ where: { userId: req.user.id }, data: { gold: { increment: house.gold } } });
+          await recordGold(tx, req.user.id, house.gold, 'house_vault_out', `house:${house.id}`);
+        }
         return { house, wasLord: true, closed: true, goldReturned: house.gold };
       }
       rest.sort((a, b) => (b.user.stats?.level ?? 0) - (a.user.stats?.level ?? 0) || a.id - b.id);
@@ -1759,7 +1775,10 @@ app.post('/api/house/disband', blockIfDetained, async (req, res) => {
   await prisma.$transaction([
     prisma.houseMember.deleteMany({ where: { houseId: house.id } }),
     prisma.house.delete({ where: { id: house.id } }),   // join requests cascade
-    ...(house.gold > 0 ? [prisma.stats.update({ where: { userId: req.user.id }, data: { gold: { increment: house.gold } } })] : []),
+    ...(house.gold > 0 ? [
+      prisma.stats.update({ where: { userId: req.user.id }, data: { gold: { increment: house.gold } } }),
+      recordGold(prisma, req.user.id, house.gold, 'house_vault_out', `house:${house.id}`),
+    ] : []),
   ]);
   for (const m of members) {
     logActivity(m.userId, 'house', m.userId === req.user.id
@@ -1860,6 +1879,9 @@ app.post('/api/market/buy', validate(schemas.marketBuy), blockIfDetained, async 
         where: { userId: found.sellerId },
         data:  { gold: { increment: found.price } },
       });
+      const lref = `item:${found.itemId}:${found.quantity}:listing:${found.id}`;
+      await recordGold(tx, req.user.id, -found.price, 'market_buy', lref);
+      await recordGold(tx, found.sellerId, found.price, 'market_sell', lref);
 
       // Add item to buyer inventory (upsert-style).
       const existing = await tx.inventory.findFirst({ where: { userId: req.user.id, itemId: found.itemId } });
@@ -1908,6 +1930,7 @@ app.post('/api/market/list', validate(schemas.marketList), blockIfDetained, asyn
       if (paid.count === 0) throw { code: 'NO_GOLD' };
 
       const inv = await tx.inventory.findUnique({ where: { id: inventoryId }, include: { item: { select: { name: true } } } });
+      await recordGold(tx, req.user.id, -fee, 'market_fee', `item:${inv.itemId}:${quantity}`);
       if (inv.quantity <= 0) await tx.inventory.delete({ where: { id: inventoryId } });
 
       const created = await tx.listing.create({
@@ -1998,6 +2021,7 @@ app.post('/api/inventory/use', validate(schemas.inventoryId), blockIfDetained, a
       if (Object.keys(statsUpdate).length > 0) {
         await tx.stats.update({ where: { userId: req.user.id }, data: statsUpdate });
       }
+      if (effect.gold) await recordGold(tx, req.user.id, effect.gold, 'item_use', `item:${inv.itemId}:1`);
 
       await takeFromInventory(tx, inv.id, req.user.id, 1);
 
@@ -2052,6 +2076,7 @@ app.post('/api/shop/buy', validate(schemas.shopBuy), blockIfDetained, async (req
         data:  { gold: { decrement: cost } },
       });
       if (deducted.count === 0) throw { code: 'NO_GOLD' };
+      await recordGold(tx, req.user.id, -cost, 'shop_buy', `item:${item.id}:${qty}`);
 
       const existing = await tx.inventory.findFirst({ where: { userId: req.user.id, itemId: item.id } });
       if (existing) {
@@ -2106,6 +2131,7 @@ app.post('/api/inventory/sell', validate(schemas.inventorySell), blockIfDetained
       await takeFromInventory(tx, inv.id, req.user.id, qty);
 
       await tx.stats.update({ where: { userId: req.user.id }, data: { gold: { increment: totalValue } } });
+      await recordGold(tx, req.user.id, totalValue, 'sell_vendor', `item:${inv.itemId}:${qty}`);
 
       return { itemName: inv.item.name, qty, totalValue };
     });
@@ -2506,6 +2532,10 @@ app.post('/api/raid/npc', validate(schemas.raidNpc), async (req, res) => {
       }
 
       await tx.stats.update({ where: { userId: req.user.id }, data: outcomeData });
+      if (won) {
+        await recordGold(tx, req.user.id, goldGain, 'raid_npc', `loc:${location.id}`);
+        await recordGold(tx, req.user.id, talePrice, 'tale_price', `raid:${location.id}`);
+      }
       return { won, goldGain, talePrice, xpGain, jailMins, hospitalMins, hpLost,
                energySpent: energy.spent, energyCost: energy.cost, manaSurge: energy.manaSurge };
     });
@@ -2669,6 +2699,8 @@ app.post('/api/raid/player', validate(schemas.raidPlayer), async (req, res) => {
       if (Object.keys(defenderUpdate).length > 0) {
         await tx.stats.update({ where: { userId: targetId }, data: defenderUpdate });
       }
+      await recordGold(tx, req.user.id, goldStolen, 'pvp_won', `user:${targetId}`);
+      await recordGold(tx, targetId, -goldStolen, 'pvp_lost', `user:${req.user.id}`);
 
       return { won, goldStolen, xpGain, defenderHospitalized, defenderHospitalMins,
                attackerHospitalized: attackerHospitalMins > 0, attackerHospitalMins,
@@ -3282,6 +3314,7 @@ app.post('/api/wagon/build', blockIfDetained, async (req, res) => {
           gold: { decrement: nextTier.gold },
         },
       });
+      await recordGold(tx, req.user.id, -nextTier.gold, 'wagon', `tier:${nextTier.tier}`);
 
       req._builtTierName = nextTier.name;
     });
@@ -3728,6 +3761,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       // Check for victory before the monster retaliates
       if (monsterHealth <= 0) {
         let goldReward = 10 + session.monsterLevel * 4 + Math.floor(Math.random() * 10);
+        const baseGold = goldReward;
         // Tale-price is worked out on the base fight gold, before skill gold.
         const talePrice = rollTalePrice(req.user.characterClass, goldReward);
         const xpReward = applyXpBonus(8 + session.monsterLevel * 3, xpPct);
@@ -3752,6 +3786,9 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
           where: { userId: req.user.id },
           data: { gold: { increment: goldReward + talePrice }, xp: { increment: xpReward }, health: playerHealth },
         });
+        await recordGold(tx, req.user.id, baseGold, 'monster', `zone:${session.zoneId}:${session.monsterName}`);
+        for (const b of skillBonuses) await recordGold(tx, req.user.id, b.gold, 'skill_bonus', `skill:${b.skillKey}`);
+        await recordGold(tx, req.user.id, talePrice, 'tale_price', `monster:${session.zoneId}`);
 
         // Roll loot drops, if this monster has a loot table.
         const drops = [];

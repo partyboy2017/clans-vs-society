@@ -250,7 +250,7 @@
   // ─── Tabs ──────────────────────────────────────────────────────────────────
   const TABS = [
     ['overview', 'Overview'], ['players', 'Players'], ['logins', 'Login Log'], ['economy', 'Economy'],
-    ['market', 'Market'], ['items', 'Items'], ['houses', 'Houses'], ['feedback', 'Feedback'],
+    ['analytics', 'Analytics'], ['market', 'Market'], ['items', 'Items'], ['houses', 'Houses'], ['feedback', 'Feedback'],
     ['errors', 'Errors'], ['announcements', 'Announcements'], ['audit', 'Audit Log'],
   ];
   const badges = {};
@@ -741,7 +741,199 @@
     if(d.total > d.pageSize) view.appendChild(pager(d, p => viewAudit(view, null, p)));
   }
 
+  // ─── Analytics ─────────────────────────────────────────────────────────────
+  // Day keys are UTC ('YYYY-MM-DD'), the same as the server's daily buckets.
+  function lastDays(n){
+    const out = [];
+    for(let i = n - 1; i >= 0; i--){
+      const key = new Date(Date.now() - i * 864e5).toISOString().slice(0, 10);
+      out.push({ key, label: Number(key.slice(5, 7)) + '/' + Number(key.slice(8)) });
+    }
+    return out;
+  }
+  const hrs = m => m == null ? '—' : m < 60 ? Math.round(m) + 'm' : (m / 60).toFixed(m < 600 ? 1 : 0) + 'h';
+  const dec = (v, d = 1) => v == null ? '—' : Number(v).toFixed(d);
+  const pct = (r, e) => e ? Math.round(r / e * 100) + '%' : '—';
+  const signed = v => (v > 0 ? '+' : '') + num(v);
+
+  // Single-series column chart (same look as the Overview chart).
+  function colChart(rows, valueOf, titleOf){
+    const max = Math.max(1, ...rows.map(valueOf));
+    const every = Math.ceil(rows.length / 10);
+    return `<div class="cols">${rows.map((r, i) => `<div class="c" title="${esc(titleOf(r))}"><div class="cb" style="height:${(valueOf(r)/max*100).toFixed(1)}%"></div><div class="cl">${i % every === 0 ? esc(r.label) : '&nbsp;'}</div></div>`).join('')}</div>`;
+  }
+
+  // Two bars per day: gold created (green) and destroyed (red).
+  function pairChart(rows){
+    const W = 640, H = 180, P = { l:48, r:6, t:8, b:20 };
+    const max = Math.max(1, ...rows.map(r => Math.max(r.a, r.b)));
+    const slot = (W - P.l - P.r) / rows.length, bw = Math.max(1, slot / 2 - 1);
+    const Y = v => H - P.b - v / max * (H - P.t - P.b);
+    const fmt = v => v >= 1e6 ? (v/1e6).toFixed(1) + 'M' : v >= 1e3 ? (v/1e3).toFixed(0) + 'k' : Math.round(v);
+    const every = Math.ceil(rows.length / 8);
+    return `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Gold created and destroyed per day">
+      ${[0, max/2, max].map(v => `<line x1="${P.l}" x2="${W-P.r}" y1="${Y(v)}" y2="${Y(v)}" stroke="rgba(176,141,69,0.15)"/><text x="${P.l-6}" y="${Y(v)+3}" fill="#93897A" font-size="10" text-anchor="end" font-family="JetBrains Mono">${fmt(v)}</text>`).join('')}
+      ${rows.map((r, i) => {
+        const x = P.l + i * slot;
+        return `<g><title>${esc(r.key)}: created ${num(r.a)}, destroyed ${num(r.b)}</title>
+          <rect x="${(x + 0.5).toFixed(1)}" y="${Y(r.a).toFixed(1)}" width="${bw.toFixed(1)}" height="${(H - P.b - Y(r.a)).toFixed(1)}" style="fill:var(--green-bright)"/>
+          <rect x="${(x + 0.5 + bw + 1).toFixed(1)}" y="${Y(r.b).toFixed(1)}" width="${bw.toFixed(1)}" height="${(H - P.b - Y(r.b)).toFixed(1)}" style="fill:var(--rust-bright)"/>
+          ${i % every === 0 ? `<text x="${x.toFixed(1)}" y="${H-6}" fill="#93897A" font-size="10" font-family="JetBrains Mono">${esc(r.label)}</text>` : ''}</g>`;
+      }).join('')}
+    </svg>`;
+  }
+
+  async function viewAnalytics(view){
+    const [lv, gd, pt, rt, it] = await Promise.all([
+      api('/api/admin/analytics/leveling'), api('/api/admin/analytics/gold'), api('/api/admin/analytics/playtime'),
+      api('/api/admin/analytics/retention'), api('/api/admin/analytics/items'),
+    ]);
+    const src = k => (gd.sources[k] && gd.sources[k].label) || k;
+    const kind = k => (gd.sources[k] && gd.sources[k].kind) || 'admin';
+
+    // Gold created / destroyed per day. Transfers between players are left out.
+    const days = lastDays(gd.days);
+    const perDay = Object.fromEntries(days.map(d => [d.key, { ...d, a: 0, b: 0 }]));
+    let created = 0, destroyed = 0;
+    for(const r of gd.daily){
+      const k = kind(r.source), d = perDay[r.day];
+      if(k === 'transfer') continue;
+      if(d){ d.a += r.gained; d.b += r.lost; }
+      created += r.gained; destroyed += r.lost;
+    }
+    const levelMax = Math.max(1, ...lv.current.map(r => r.players));
+    const ptDays = days.map(d => { const r = pt.daily.find(x => x.day === d.key); return { ...d, players: r ? r.players : 0, minutes: r ? r.minutes : 0 }; });
+
+    const table = (head, rows, empty) => rows.length
+      ? `<div class="table-wrap" style="border:none"><table class="t"><thead><tr>${head}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`
+      : `<div class="empty">${empty}</div>`;
+    const itemRows = list => list.map(r => `<tr><td>${esc(r.name)} <span class="muted small">${esc(r.type || '')}</span></td><td class="num">${num(r.qty)}</td><td class="num">${num(r.sales)}</td><td class="num">${num(r.gold)}</td><td class="num hide-sm">${num(r.players)}</td></tr>`);
+    const itemHead = '<th>Item</th><th class="num">Qty</th><th class="num">Sales</th><th class="num">Gold</th><th class="num hide-sm">Players</th>';
+
+    view.innerHTML = `
+      <div class="sec-note">Recording started when this update was deployed${gd.ledgerSince ? ' (first gold entry ' + esc(full(gd.ledgerSince)) + ')' : ''}. Days are UTC. Windows are the last ${gd.days} days unless stated.</div>
+
+      <div class="panel">
+        <div class="panel-title">Gold</div>
+        <div class="tiles">
+          <div class="tile"><div class="tile-label">Gold held by players</div><div class="tile-value">${num(gd.playerGold)}</div><div class="tile-sub">${num(gd.houseGold)} in house vaults</div></div>
+          <div class="tile good"><div class="tile-label">Created, ${gd.days}d</div><div class="tile-value">${num(created)}</div></div>
+          <div class="tile alert"><div class="tile-label">Destroyed, ${gd.days}d</div><div class="tile-value">${num(destroyed)}</div></div>
+          <div class="tile"><div class="tile-label">Net, ${gd.days}d</div><div class="tile-value">${signed(created - destroyed)}</div></div>
+        </div>
+        <div class="sec-note">Per day: gold created (green) and destroyed (red). Gold moved between players (PvP, market, house vaults) is not counted here. Admin edits count by their sign.</div>
+        ${pairChart(Object.values(perDay))}
+        <div style="margin-top:1rem">${table(
+          '<th>Source</th><th>Type</th><th class="num">Gold</th><th class="num hide-sm">Events</th><th class="num hide-sm">Players</th><th class="num" title="Gold from this source divided by all players\' playtime">Per hour (all play)</th><th class="num" title="Gold from this source divided by the playtime of the players who earned it">Per hour (earners)</th>',
+          gd.bySource.map(r => `<tr><td>${esc(src(r.source))} <span class="muted small mono">${esc(r.source)}</span></td><td class="small">${esc(kind(r.source))}</td><td class="num">${signed(r.gold)}</td><td class="num hide-sm">${num(r.events)}</td><td class="num hide-sm">${num(r.players)}</td><td class="num">${r.perHourAll == null ? '—' : num(Math.round(r.perHourAll))}</td><td class="num">${r.perHourEarners == null ? '—' : num(Math.round(r.perHourEarners))}</td></tr>`),
+          'No gold changes recorded yet.')}
+        </div>
+        <div class="sec-note" style="margin:0.6rem 0 0">Per hour (all play) = gold from the source ÷ total playtime of all players (${dec(gd.playHours)}h). Per hour (earners) = gold from the source ÷ playtime of only the players who got gold from it. Neither is time spent on that activity alone.</div>
+      </div>
+
+      <div class="grid2" style="margin-top:1rem">
+        <div class="panel">
+          <div class="panel-title">Leveling</div>
+          <div class="sec-note">Time from signup to first reaching each level. Calendar days use every recorded level-up. Playtime only counts players who signed up on or after ${lv.playtimeSince ? esc(lv.playtimeSince) : 'the day playtime recording starts'} (the "tracked" column).</div>
+          ${table('<th class="num">Level</th><th class="num">Players</th><th class="num">Median days</th><th class="num">Avg days</th><th class="num">Tracked</th><th class="num">Median play</th><th class="num">Avg play</th>',
+            lv.byLevel.map(r => `<tr><td class="num">${r.level}</td><td class="num">${num(r.players)}</td><td class="num">${dec(r.medDays)}</td><td class="num">${dec(r.avgDays)}</td><td class="num">${num(r.tracked)}</td><td class="num">${r.medPlayHours == null ? '—' : dec(r.medPlayHours) + 'h'}</td><td class="num">${r.avgPlayHours == null ? '—' : dec(r.avgPlayHours) + 'h'}</td></tr>`),
+            'No level-ups recorded yet. Use "Backfill level history" below to load past ones.')}
+        </div>
+        <div class="panel">
+          <div class="panel-title">Current levels</div>
+          <div class="bars">${lv.current.map(r => `<div class="bar-row"><span>Level ${r.level}</span><div class="bt"><div class="bf" style="width:${(r.players/levelMax*100).toFixed(1)}%"></div></div><span class="bv">${r.players}</span></div>`).join('') || '<div class="empty">No players yet</div>'}</div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">Playtime</div>
+        <div class="tiles">
+          <div class="tile"><div class="tile-label">Players who played, ${pt.days}d</div><div class="tile-value">${num(pt.players)}</div></div>
+          <div class="tile"><div class="tile-label">Total playtime, ${pt.days}d</div><div class="tile-value">${hrs(pt.totalMinutes)}</div></div>
+          <div class="tile"><div class="tile-label">Avg per player, ${pt.days}d</div><div class="tile-value">${pt.players ? hrs(pt.totalMinutes / pt.players) : '—'}</div></div>
+          <div class="tile"><div class="tile-label">Avg per day played</div><div class="tile-value">${pt.playerDays ? hrs(pt.totalMinutes / pt.playerDays) : '—'}</div><div class="tile-sub">per player, on days they played</div></div>
+        </div>
+        <div class="sec-note">Playtime counts minutes with page activity (any page load or game action). A tab left open with nothing happening is not counted after about 2 minutes. The travel page checks in every 20 seconds, so watching a journey counts.</div>
+        <div class="grid2">
+          <div><div class="small muted mono">PLAYERS PER DAY</div>${colChart(ptDays, d => d.players, d => d.key + ': ' + d.players + ' players')}</div>
+          <div><div class="small muted mono">PLAYTIME PER DAY</div>${colChart(ptDays, d => d.minutes, d => d.key + ': ' + hrs(d.minutes))}</div>
+        </div>
+        ${table('<th>Player</th><th class="num">Lvl</th><th class="num">Playtime</th><th class="num">Days played</th>',
+          pt.top.map(r => `<tr class="click" data-player="${r.id}"><td>${esc(r.name)}</td><td class="num">${r.level ?? '—'}</td><td class="num">${hrs(r.minutes)}</td><td class="num">${r.days}</td></tr>`),
+          'No playtime recorded yet.')}
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">Retention by signup week</div>
+        <div class="sec-note">Players grouped by the week (Monday, UTC) they signed up, last 26 weeks. "Back after N days" = the player was seen N or more days after signing up (newest of last seen, last login, last day played). Each % only counts players who signed up at least N days ago (shown as the number under it).</div>
+        ${table('<th>Week of</th><th class="num">Signups</th><th class="num">Back after 1 day</th><th class="num">7 days</th><th class="num">30 days</th>',
+          rt.cohorts.map(c => `<tr><td class="mono small">${esc(c.week)}</td><td class="num">${num(c.signups)}</td>
+            <td class="num">${pct(c.r1, c.e1)} <span class="muted small">/${c.e1}</span></td>
+            <td class="num">${pct(c.r7, c.e7)} <span class="muted small">/${c.e7}</span></td>
+            <td class="num">${pct(c.r30, c.e30)} <span class="muted small">/${c.e30}</span></td></tr>`),
+          'No signups in the last 26 weeks.')}
+      </div>
+
+      <div class="grid2" style="margin-top:1rem">
+        <div class="panel">
+          <div class="panel-title">Sold to the General Store · ${it.days}d</div>
+          <div class="sec-note">What players sell for gold today. Use this to plan the market.</div>
+          ${table(itemHead, itemRows(it.sold), 'No sales recorded yet.')}
+        </div>
+        <div class="panel">
+          <div class="panel-title">Bought from the General Store · ${it.days}d</div>
+          ${table(itemHead, itemRows(it.bought), 'No purchases recorded yet.')}
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">Level history backfill</div>
+        <div class="sec-note">Copies past "Reached Level N" entries from the activity log into the level history. Run it once after deploying. Running it again adds nothing new. It is recorded in the audit log.</div>
+        <button class="btn-a" id="an-backfill">Backfill level history</button>
+      </div>`;
+
+    $('#an-backfill').addEventListener('click', async () => {
+      if(!confirm('Copy past level-ups from the activity log into the level history?')) return;
+      try { const r = await api('/api/admin/analytics/backfill-levels', {}); toast(`Level history: ${r.added} row${r.added === 1 ? '' : 's'} added`); route(); }
+      catch(err){ toast(err.message, true); }
+    });
+  }
+
+  // Player drawer: level history, playtime and gold ledger.
+  async function loadPlayerAnalytics(id, box){
+    const [a, ledger] = await Promise.all([api('/api/admin/analytics/player/' + id), api('/api/admin/analytics/player/' + id + '/ledger?page=1')]);
+    if(openPlayerId !== id) return;
+    const days = lastDays(30).map(d => { const r = a.days.find(x => x.day === d.key); return { ...d, minutes: r ? r.minutes : 0 }; });
+    box.innerHTML = `
+      <div class="panel">
+        <div class="panel-title">Playtime <span class="muted small mono">${hrs(a.totalMinutes)} total</span></div>
+        ${colChart(days, d => d.minutes, d => d.key + ': ' + hrs(d.minutes))}
+        <div class="sec-note" style="margin:0.6rem 0 0">Minutes with page activity per UTC day, last 30 days.</div>
+      </div>
+      <div class="panel">
+        <div class="panel-title">Level history</div>
+        ${a.levels.length ? `<div class="scroll-list"><table class="t"><thead><tr><th class="num">Level</th><th>Reached</th><th class="num">After signup</th></tr></thead><tbody>
+          ${a.levels.map(l => `<tr><td class="num">${l.level}</td><td class="mono small">${esc(full(l.reachedAt))}</td><td class="num">${dur(l.secondsSinceSignup)}</td></tr>`).join('')}
+        </tbody></table></div>` : '<div class="muted small">No level-ups recorded.</div>'}
+      </div>
+      <div class="panel">
+        <div class="panel-title">Gold history</div>
+        ${a.goldBySource.length ? `<table class="t" style="margin-bottom:0.8rem"><tbody>${a.goldBySource.map(s => `<tr><td>${esc(s.source)}</td><td class="num">${signed(s.gold)}</td><td class="num muted">${num(s.events)}×</td></tr>`).join('')}</tbody></table>` : ''}
+        <div id="pa-ledger"></div>
+      </div>`;
+    const lbox = $('#pa-ledger', box);
+    function drawLedger(d){
+      lbox.innerHTML = d.entries.length ? `<div class="scroll-list"><table class="t"><thead><tr><th>When</th><th>Source</th><th class="num">Change</th><th class="num">Balance</th><th class="hide-sm">Ref</th></tr></thead><tbody>
+        ${d.entries.map(e => `<tr><td class="mono small" title="${esc(full(e.createdAt))}">${new Date(e.createdAt).toLocaleString([], { month:'short', day:'numeric', hour:'numeric', minute:'2-digit' })}</td><td class="small">${esc(e.source)}</td>
+          <td class="num" style="color:${e.amount > 0 ? 'var(--green-bright)' : 'var(--rust-bright)'}">${signed(e.amount)}</td><td class="num">${num(e.balanceAfter)}</td><td class="mono small muted hide-sm">${esc(e.ref || '')}</td></tr>`).join('')}
+        </tbody></table></div>` : '<div class="muted small">No gold changes recorded.</div>';
+      if(d.total > d.pageSize) lbox.appendChild(pager(d, p => api('/api/admin/analytics/player/' + id + '/ledger?page=' + p).then(drawLedger).catch(err => toast(err.message, true))));
+    }
+    drawLedger(ledger);
+  }
+
   const VIEWS = {
+    analytics: viewAnalytics,
     overview: viewOverview, players: viewPlayers, logins: viewLogins, economy: viewEconomy,
     market: viewMarket, items: viewItems, houses: viewHouses, feedback: viewFeedback,
     errors: viewErrors, announcements: viewAnnouncements, audit: viewAudit,
@@ -872,6 +1064,8 @@
           <div>${d.sharedIp.map(x => `<a class="plink" data-player="${x.id}">${esc(x.name)}</a> <span class="muted mono small">${esc(x.ip)}</span>`).join('<br>')}</div>` : ''}
       </div>
 
+      <div id="pa-box"><div class="panel"><div class="panel-title">Playtime, levels and gold history</div><div class="loading">Loading…</div></div></div>
+
       <div class="panel">
         <div class="panel-title">Recent logins</div>
         <div class="scroll-list">${d.logins.length ? `<table class="t"><tbody>${d.logins.map(e => `<tr>
@@ -894,6 +1088,7 @@
       </div>`;
 
     const body = $('#drawer-body');
+    loadPlayerAnalytics(u.id, $('#pa-box', body)).catch(err => { $('#pa-box', body).innerHTML = `<div class="panel"><span class="muted">${esc(err.message)}</span></div>`; });
     const grid = $('#stat-grid', body);
     const saveBtn = body.querySelector('[data-act="save-stats"]');
     if(grid){

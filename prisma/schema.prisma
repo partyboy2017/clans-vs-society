@@ -274,3 +274,45 @@ model GoldSnapshot {
   @@index([takenAt])
   @@index([userId, takenAt])
 }
+
+// ─── Analytics (admin only) ───────────────────────────────────────────────────
+
+// One row per change to a player's gold, written in the same transaction as
+// the change (see analytics.js recordGold). amount is signed. Pruned after
+// 180 days (GOLD_LEDGER_KEEP_DAYS).
+model GoldLedger {
+  id           Int      @id @default(autoincrement())
+  userId       Int
+  amount       Int
+  source       String
+  ref          String?
+  balanceAfter Int?
+  createdAt    DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([source, createdAt])
+  @@index([createdAt])
+}
+
+// First time each player reached each level. Kept forever.
+model LevelUp {
+  id                 Int      @id @default(autoincrement())
+  userId             Int
+  level              Int
+  reachedAt          DateTime @default(now())
+  secondsSinceSignup Int
+
+  @@unique([userId, level])
+  @@index([level])
+}
+
+// Active play time per player per UTC day, in seconds (see analytics.js
+// recordPlaytime). Pruned after 180 days (PLAY_DAY_KEEP_DAYS).
+model PlayDay {
+  userId  Int
+  day     DateTime @db.Date
+  seconds Int      @default(0)
+
+  @@id([userId, day])
+  @@index([day])
+}

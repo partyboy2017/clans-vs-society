@@ -215,7 +215,7 @@ const SKILL_TREES = {
       cost:     4,
       requires: 'WARRIOR_1',
       type:     'active',
-      desc:     'Slam your shield into the enemy for 15 + Strength damage and a brief stun. Costs 15 energy.',
+      desc:     'Slam your shield into the enemy for 25 + Strength damage and a brief stun. Costs 15 energy.',
     },
     {
       key:      'WARRIOR_3',
@@ -244,7 +244,7 @@ const SKILL_TREES = {
       cost:     4,
       requires: 'RANGER_1',
       type:     'active',
-      desc:     'Strike from the shadows for high damage before they see you coming. Costs 18 energy.',
+      desc:     'Strike from the shadows for 25 + Dexterity damage before they see you coming. Costs 18 energy.',
     },
     {
       key:      'RANGER_3',
@@ -329,7 +329,7 @@ const SKILL_TREES = {
       cost:     4,
       requires: 'SHADOWBLADE_1',
       type:     'active',
-      desc:     'A critical strike to the spine. Deals double gold as a damage bonus if it kills. Costs 15 energy.',
+      desc:     'A critical strike to the spine for 20–49 + Strength damage. Deals double gold as a damage bonus if it kills. Costs 15 energy.',
     },
     {
       key:      'SHADOWBLADE_3',
@@ -424,7 +424,7 @@ const RAID_LOCATION_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes per location
 //   killGoldMult — gold reward multiplier if this skill lands the killing blow
 //   winBonusGoldMin/Max — extra gold added if the fight is won
 const COMBAT_SKILLS = {
-  WARRIOR_2:     { energy: 15, damage: 15, stun: true },          // Shield Bash
+  WARRIOR_2:     { energy: 15, damage: 25, stun: true },          // Shield Bash (D-031: 15 → 25)
   RANGER_2:      { energy: 18, damage: 25 },                      // Ambush
   MAGICIAN_2:    { energy: 12, damage: 35 },                      // Fireball
   NECROMANCER_2: { energy: 20, damage: 25, heal: 25 },            // Soul Drain (D-011 B)
@@ -439,10 +439,10 @@ const COMBAT_SKILLS = {
 const SKILL_MIN_DAMAGE = 1;
 const SKILL_SCALING = {
   WARRIOR_2:     'strength',      // Shield Bash
-  RANGER_2:      'strength',      // Ambush
+  RANGER_2:      'dexterity',     // Ambush (D-031: was strength)
   MAGICIAN_2:    'intelligence',  // Fireball
   NECROMANCER_2: 'intelligence',  // Soul Drain (damage only; heal stays flat)
-  SHADOWBLADE_2: 'dexterity',     // Backstab (base stays a 20–49 roll)
+  SHADOWBLADE_2: 'strength',      // Backstab (D-031: was dexterity; base stays a 20–49 roll)
 };
 for (const [k, stat] of Object.entries(SKILL_SCALING)) COMBAT_SKILLS[k].scaleStat = stat;
 
@@ -3596,7 +3596,11 @@ app.get('/api/wiki', async (req, res) => {
       weakFoe: {
         tiers: WEAK_FOE_TIERS.map(t => ({ minGap: t.minGap, rewardPct: t.rewardPct, dropPct: t.dropPct })),
       },
-      skillScaling: { minDamage: SKILL_MIN_DAMAGE },
+      skillScaling: {
+        minDamage: SKILL_MIN_DAMAGE,
+        // D-031: per-skill scaling stat so the wiki never hard-codes it.
+        skills: Object.entries(SKILL_SCALING).map(([key, stat]) => ({ key, stat })),
+      },
     };
 
     res.json({ classes, skills, zones, raidLocations, items, mechanics });

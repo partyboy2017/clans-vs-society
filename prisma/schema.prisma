@@ -295,6 +295,20 @@ model GoldLedger {
   @@index([createdAt])
 }
 
+// One row per store purchase (General Store and city shops), for the daily
+// limit per item (D-038, store-limits.js). Rows older than 2 days are pruned
+// by the hourly job.
+model StorePurchase {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  itemId    Int
+  quantity  Int
+  createdAt DateTime @default(now())
+
+  @@index([userId, itemId, createdAt])
+  @@index([createdAt])
+}
+
 // First time each player reached each level. Kept forever.
 model LevelUp {
   id                 Int      @id @default(autoincrement())

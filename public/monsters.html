@@ -45,6 +45,7 @@
   .combat-bar-fill.player{background:var(--green-bright);}
   .combat-bar-fill.monster{background:var(--rust-bright);}
   .combat-hp-text{font-family:'JetBrains Mono',monospace;font-size:0.68rem;color:var(--ash);text-align:center;}
+  .combat-shield{font-family:'JetBrains Mono',monospace;font-size:0.64rem;color:var(--brass);text-align:center;margin-top:0.3rem;letter-spacing:0.06em;}
   .combat-divider{font-family:'Cinzel',serif;font-size:1.4rem;color:var(--brass-dim);}
 
   .combat-actions{display:flex;gap:0.8rem;}
@@ -130,6 +131,7 @@
             <div class="combat-level">&nbsp;</div>
             <div class="combat-bar-track"><div class="combat-bar-fill player" id="player-hp-bar" style="width:100%"></div></div>
             <div class="combat-hp-text" id="player-hp-text">— / —</div>
+            <div class="combat-shield" id="player-shield" style="display:none;" title="Blessing: soaks monster damage before HP. Lasts this fight only.">BLESSING SHIELD <span id="player-shield-val">0</span></div>
           </div>
           <div class="combat-divider">VS</div>
           <div class="combat-side">
@@ -224,6 +226,7 @@
     document.getElementById('monster-level').textContent = `LEVEL ${session.monsterLevel}`;
     updateMonsterBar(session.monsterHealth, session.monsterMaxHealth);
     updatePlayerCombatBar(myStats.health, myStats.maxHealth);
+    updateShield(session.shieldHp);
     renderCombatSkills();
   }
 
@@ -267,6 +270,13 @@
     document.getElementById('player-hp-text').textContent = `${Math.max(0,hp)} / ${maxHp}`;
   }
 
+  // Blessing shield (Clerics with CLERIC_3): hidden when empty.
+  function updateShield(hp){
+    const n = Math.max(0, Number(hp) || 0);
+    document.getElementById('player-shield').style.display = n > 0 ? 'block' : 'none';
+    document.getElementById('player-shield-val').textContent = n;
+  }
+
   function setCombatButtonsDisabled(disabled){
     document.getElementById('btn-attack').disabled = disabled;
     document.getElementById('btn-defend').disabled = disabled;
@@ -284,6 +294,9 @@
     try {
       const data = await apiPost('/api/monsters/start', { zoneId });
       addLog(`You venture into the <span class="gain">${zoneName}</span> and encounter a <span class="loss">${data.session.monsterName}</span> (Level ${data.session.monsterLevel}).`);
+      if(data.session.shieldHp > 0){
+        addLog(`<span class="gain">Your Blessing grants a ${data.session.shieldHp} HP shield for this fight.</span>`);
+      }
       if(data.manaSurge){
         addLog(`<span class="gain">Mana Surge — no energy spent.</span>`);
         showToast('Mana Surge — no energy spent.');
@@ -335,6 +348,9 @@
           addLog(`The ${currentSession.monsterName} is stunned and does not strike.`);
         } else if(entry.actor === 'monster'){
           addLog(`The ${currentSession.monsterName} strikes you for <span class="loss">${entry.amount} damage</span>.`);
+          if(entry.absorbed > 0){
+            addLog(`Your Blessing absorbs <span class="gain">${entry.absorbed} damage</span>.${entry.shieldLeft > 0 ? ` Shield left: ${entry.shieldLeft}.` : ' The shield breaks.'}`);
+          }
         }
       });
 
@@ -388,6 +404,7 @@
       // Ongoing — update bars from the latest session snapshot
       updateMonsterBar(data.session.monsterHealth, data.session.monsterMaxHealth);
       updatePlayerCombatBar(data.playerHealth, myStats.maxHealth);
+      updateShield(data.session.shieldHp);
       currentSession = data.session;
       if(myStats) myStats.health = data.playerHealth;
 

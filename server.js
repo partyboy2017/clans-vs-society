@@ -365,7 +365,7 @@ const SKILL_TREES = {
       cost:     6,
       requires: 'CLERIC_2',
       type:     'passive',
-      desc:     'The gods favour you when you sleep. Resting restores an extra 20 HP.',
+      desc:     '[LORE PENDING R-001] Start every monster fight with a 20 HP shield. Monster damage hits the shield first; it lasts only for that fight and does not regenerate.',
     },
   ],
 
@@ -1306,11 +1306,7 @@ app.post('/api/action/rest', blockIfDetained, async (req, res) => {
       return res.status(400).json({ error: 'You are on the road. Finish or turn back from your journey first.' });
     }
 
-    // Blessing (CLERIC_3): rest restores an extra 20 HP (still capped at maxHealth)
-    let restoredHealth = stats.maxHealth;
-    if (characterClass === 'CLERIC' && await hasSkill(req.user.id, 'CLERIC_3')) {
-      restoredHealth = Math.min(stats.maxHealth + 20, stats.maxHealth);
-    }
+    const restoredHealth = stats.maxHealth;
 
     // Gold balance, cooldown and "not travelling" are all enforced atomically in
     // the WHERE so two concurrent requests can't both rest.
@@ -3587,6 +3583,16 @@ async function combatSkillsFor(user) {
     .map(sk => ({ key: sk.key, name: sk.name, energyCost: COMBAT_SKILLS[sk.key].energy }));
 }
 
+// Blessing (CLERIC_3, passive, D-013 option 3): every monster fight starts with
+// a shield that soaks monster damage before HP. Lives on the CombatSession, so
+// it ends with the fight (win, loss, flee), never regenerates, and never
+// touches PvP or raids. It is not healing: Holy Light does not restore it.
+const BLESSING_SHIELD_HP = 20;
+async function blessingShieldFor(user) {
+  if (user.characterClass !== 'CLERIC') return 0;
+  return (await hasSkill(user.id, 'CLERIC_3')) ? BLESSING_SHIELD_HP : 0;
+}
+
 app.get('/api/monsters/session', async (req, res) => {
   if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
   try {
@@ -3612,6 +3618,7 @@ app.post('/api/monsters/start', validate(schemas.monstersStart), async (req, res
 
   // Class perks: energy discount / Mana Surge on starting a hunt.
   const energy = await actionEnergy(zone.energyCost, req.user);
+  const shieldHp = await blessingShieldFor(req.user);
 
   try {
     const session = await prisma.$transaction(async (tx) => {
@@ -3648,6 +3655,7 @@ app.post('/api/monsters/start', validate(schemas.monstersStart), async (req, res
           monsterHealth:    monster.maxHealth,
           monsterAttack:    monster.attack,
           monsterDefense:   monster.defense,
+          shieldHp,
         },
       });
     });
@@ -3720,6 +3728,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       let monsterStunned = false;
       let skillKilled    = false;
       let energySpent    = 0;
+      let shieldHp       = Math.max(0, Math.min(BLESSING_SHIELD_HP, Number(session.shieldHp) || 0));
 
       // Player's turn
       if (action === 'attack') {
@@ -3820,8 +3829,13 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       } else {
         let monsterDmg = Math.max(1, session.monsterAttack + Math.floor(Math.random() * 6) - stats.defense);
         if (action === 'defend') monsterDmg = Math.ceil(monsterDmg / 2);
-        playerHealth = Math.max(0, playerHealth - monsterDmg);
-        log.push({ actor: 'monster', action: 'attack', amount: monsterDmg });
+        // Blessing shield soaks damage first.
+        const absorbed = Math.min(shieldHp, monsterDmg);
+        shieldHp -= absorbed;
+        playerHealth = Math.max(0, playerHealth - (monsterDmg - absorbed));
+        const entry = { actor: 'monster', action: 'attack', amount: monsterDmg };
+        if (absorbed > 0) { entry.absorbed = absorbed; entry.shieldLeft = shieldHp; }
+        log.push(entry);
       }
 
       // Defeat check
@@ -3844,10 +3858,10 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       await tx.stats.update({ where: { userId: req.user.id }, data: { health: playerHealth } });
       const updatedSession = await tx.combatSession.update({
         where: { userId: req.user.id },
-        data: { monsterHealth, usedSkills, turnCount: { increment: 1 } },
+        data: { monsterHealth, usedSkills, shieldHp, turnCount: { increment: 1 } },
       });
 
-      return { ongoing: true, log, session: updatedSession, playerHealth, energySpent };
+      return { ongoing: true, log, session: updatedSession, playerHealth, shieldHp, energySpent };
     });
 
     if (result.won) {

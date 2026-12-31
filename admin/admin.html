@@ -496,7 +496,7 @@
       </tbody></table></div>` : '<div class="table-wrap"><div class="empty">No active listings.</div></div>'}`;
     view.querySelectorAll('[data-remove]').forEach(b => b.addEventListener('click', async () => {
       if(!confirm('Remove this listing? The items will be returned to the seller\'s inventory.')) return;
-      try { await api(`/api/admin/market/${b.dataset.remove}/remove`, { returnToSeller: true }); toast('Listing removed, items returned'); viewMarket(view); }
+      try { const r = await api(`/api/admin/market/${b.dataset.remove}/remove`, { returnToSeller: true }); toast(r && r.sentToStorehouse ? `Listing removed, items returned (${r.sentToStorehouse} to the seller's Storehouse: no room to carry)` : 'Listing removed, items returned'); viewMarket(view); }
       catch(err){ toast(err.message, true); }
     }));
   }
@@ -1123,7 +1123,7 @@
           }
           case 'give-item': {
             const qty = Number($('#give-qty', body).value) || 1;
-            await api(base + '/give-item', { itemId: Number($('#give-item', body).value), quantity: qty }); toast('Item given'); break;
+            const r = await api(base + '/give-item', { itemId: Number($('#give-item', body).value), quantity: qty }); toast(r && r.warning ? r.warning : 'Item given', !!(r && r.warning)); break;
           }
           case 'remove-item': {
             const qty = Number(body.querySelector(`[data-rmqty="${btn.dataset.inv}"]`).value) || 1;

@@ -229,6 +229,8 @@ model Inventory {
   quantity Int  @default(1)
   user     User @relation(fields: [userId], references: [id])
   item     Item @relation(fields: [itemId], references: [id])
+
+  @@index([userId])
 }
 
 model Listing {
@@ -307,6 +309,16 @@ model StorePurchase {
 
   @@index([userId, itemId, createdAt])
   @@index([createdAt])
+}
+
+// The Storehouse in Aurelia (D-048, wagon-capacity.js): items a lord keeps at
+// home, outside their carry limit. One row per lord per item.
+model StashItem {
+  userId   Int
+  itemId   Int
+  quantity Int @default(0)
+
+  @@id([userId, itemId])
 }
 
 // First time each player reached each level. Kept forever.

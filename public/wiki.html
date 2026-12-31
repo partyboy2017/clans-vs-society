@@ -340,7 +340,11 @@
       <div class="mechanic-block">
         <div class="mechanic-title">Inventory & Vendor</div>
         <div class="mechanic-desc">Items are earned as monster drops or purchased at the General Store. Consumables can be Used for an immediate effect (healing, energy, XP, or gold). Any item can be instantly sold to the vendor for half its base price, or listed on the player Market for other lords to buy. The stores (the General Store and every city shop) sell each lord at most ${m.storeLimitPerItem ?? 99} of each item in any 24 hours; the count is shared between the stores, each unit frees up 24 hours after it was bought, and the player Market has no limit.</div>
-      </div>`;
+      </div>
+      ${m.carryCapacity ? `<div class="mechanic-block">
+        <div class="mechanic-title">Carry Limits & the Storehouse</div>
+        <div class="mechanic-desc">A lord can carry only so many items, counted as the total of every item in the Inventory (a stack of 20 Logs counts as 20). The limit depends on your wagon: ${m.carryCapacity.map(t => `${t.name} ${t.capacity}`).join(', ')}. When you are full you can't take more: monster loot that does not fit is left behind (you are told what), and the stores and the Market refuse a purchase that would not fit. Items listed on the Market do not count while listed; if a listing expires and you have no room, what doesn't fit goes to the Storehouse. Selling, using, listing and storing items free up room. A lord already over the limit keeps everything, but can't take new items until under it. The Storehouse in Aurelia holds what you don't carry${m.stashCapacity == null ? ', with no limit for now' : `, up to ${m.stashCapacity} items`}. You can store and take items only while in Aurelia, and you can take out only as many as you have room to carry. Wagon materials must be carried to build a wagon.</div>
+      </div>` : ''}`;
   }
 
   function applySearchFilter(query){

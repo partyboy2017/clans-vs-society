@@ -15,6 +15,7 @@ const path = require('path');
 const { z } = require('zod');
 const analytics = require('./analytics');
 const { pruneStorePurchases } = require('./store-limits');
+const carry = require('./wagon-capacity');
 
 const ONLINE_WINDOW_MS     = 5 * 60 * 1000;       // "online now" = seen in last 5 min
 const LAST_SEEN_THROTTLE_MS = 60 * 1000;          // write lastSeenAt at most once a minute per player
@@ -436,11 +437,14 @@ function registerAdminRoutes(app, { prisma, logError, validate, CLASSES }) {
     const { itemId, quantity } = req.body;
     const item = await prisma.item.findUnique({ where: { id: itemId } });
     if (!item) throw fail(404, 'Item not found');
-    const existing = await prisma.inventory.findFirst({ where: { userId: id, itemId } });
-    if (existing) await prisma.inventory.update({ where: { id: existing.id }, data: { quantity: { increment: quantity } } });
-    else          await prisma.inventory.create({ data: { userId: id, itemId, quantity } });
-    await audit(req, 'give_item', id, { player: playerName(player), item: item.name, itemId, quantity });
-    res.json({ ok: true });
+    // Admin gifts bypass the carry limit (D-048); the response warns when the
+    // lord ends up over it. Locks the lord's Stats row like every other add.
+    const r = await prisma.$transaction(tx => carry.giveItems(tx, id, [{ itemId, name: item.name, qty: quantity }], { mode: 'force' }));
+    await audit(req, 'give_item', id, { player: playerName(player), item: item.name, itemId, quantity, overCarryLimitBy: r.overBy || undefined });
+    res.json({
+      ok: true, carried: r.carried, capacity: r.capacity,
+      warning: r.overBy ? `Given. The lord is now over their carry limit (${r.carried} / ${r.capacity}, ${r.wagonName}). They keep the items but can't take more until under it.` : undefined,
+    });
   }));
 
   app.post('/api/admin/players/:id/remove-item', validate(adminSchemas.removeItem), h(async (req, res) => {
@@ -668,18 +672,21 @@ function registerAdminRoutes(app, { prisma, logError, validate, CLASSES }) {
     const listingId = parseInt(req.params.listingId, 10);
     const listing = await prisma.listing.findUnique({ where: { id: listingId }, include: { item: true } });
     if (!listing) throw fail(404, 'Listing not found');
+    let returned = null;
     await prisma.$transaction(async tx => {
       await tx.listing.delete({ where: { id: listingId } });
       if (req.body.returnToSeller) {
-        const existing = await tx.inventory.findFirst({ where: { userId: listing.sellerId, itemId: listing.itemId } });
-        if (existing) await tx.inventory.update({ where: { id: existing.id }, data: { quantity: { increment: listing.quantity } } });
-        else await tx.inventory.create({ data: { userId: listing.sellerId, itemId: listing.itemId, quantity: listing.quantity } });
+        // Carry limit (D-048): what fits goes to the inventory, the rest to the Storehouse.
+        returned = await carry.giveItems(tx, listing.sellerId,
+          [{ itemId: listing.itemId, name: listing.item.name, qty: listing.quantity }], { mode: 'overflow' });
       }
     });
     await audit(req, 'remove_listing', listing.sellerId, {
       item: listing.item.name, quantity: listing.quantity, price: listing.price, returnedToSeller: req.body.returnToSeller,
+      sentToStorehouse: returned && returned.stashed.length ? returned.stashed.reduce((t, e) => t + e.qty, 0) : undefined,
     });
-    res.json({ ok: true });
+    const stashed = returned ? returned.stashed.reduce((t, e) => t + e.qty, 0) : 0;
+    res.json({ ok: true, sentToStorehouse: stashed || undefined });
   }));
 
   // ── Items ──

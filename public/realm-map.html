@@ -317,8 +317,15 @@
         .map(t => `<span class="wagon-owned">✓ ${t.name}</span>`).join(' ');
       const nextTier = data.tiers.find(t => t.isNext);
 
+      // Carry limit by tier (D-048): total items carried.
+      const c = data.carry;
+      const ladder = [`On foot ${data.onFootCapacity}`, ...data.tiers.map(t => `${t.name} ${t.capacity}`)].join(' · ');
+      const carryLine = `<div class="wagon-carry" style="font-size:0.85rem;color:var(--ash);margin-top:0.4rem;">Carry limit (items): ${ladder}.`
+        + (c ? ` Carrying ${c.carried} / ${c.capacity}.${c.carried > c.capacity ? ' Over the limit: no new items until under it.' : ''}` : '')
+        + `</div>`;
+
       if (!nextTier) {
-        sub.innerHTML = `${ownedList} — you own the fastest wagon in Karthûl.`;
+        sub.innerHTML = `${ownedList} — you own the fastest wagon in Karthûl.${carryLine}`;
         progressEl.innerHTML = '';
         btn.style.display = 'none';
         return;
@@ -328,10 +335,10 @@
       const meetsGold = data.gold >= nextTier.gold;
 
       sub.innerHTML = (ownedList ? ownedList + '<br>' : '') +
-        `<strong>${nextTier.name}</strong> — ${nextTier.desc}<br>` +
+        `<strong>${nextTier.name}</strong> — ${nextTier.desc} Carries ${nextTier.capacity} items.<br>` +
         (meetsLevel
-          ? `Requires ${nextTier.gold.toLocaleString()} gold (you have ${data.gold.toLocaleString()}) and the materials below.`
-          : `Requires Level ${nextTier.minLevel}. You are currently Level ${data.level}.`);
+          ? `Requires ${nextTier.gold.toLocaleString()} gold (you have ${data.gold.toLocaleString()}) and the materials below. The materials must be carried, not stored.`
+          : `Requires Level ${nextTier.minLevel}. You are currently Level ${data.level}.`) + carryLine;
 
       progressEl.innerHTML = nextTier.progress.map(p => {
         const pct = Math.round((p.have / p.need) * 100);

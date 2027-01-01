@@ -32,6 +32,25 @@
     }
   ];
 
+  // Unspent stat points (D-035): a count on the links where they are spent —
+  // Overview (stats) and Skills. Set from /api/me, and by pages after a spend
+  // through window.cvsSetStatPoints(n).
+  const POINTS_LINKS = ['/dashboard', '/skills'];
+  function pointsBadge(item, push){
+    if(!(item.points > 0) || item.disabled) return '';
+    return `<span class="nav-points" title="${item.points} unspent stat point${item.points === 1 ? '' : 's'}" style="font-family:JetBrains Mono,monospace;font-size:0.6rem;color:var(--bg,#111);background:var(--brass,#c9a45c);border-radius:999px;padding:0.05rem 0.45rem;${push ? 'margin-left:auto;' : 'margin-left:0.3rem;'}">${item.points}</span>`;
+  }
+  let statPoints = 0;
+  function setStatPoints(n){
+    n = Math.max(0, Math.floor(Number(n) || 0));
+    if(n === statPoints) return;
+    statPoints = n;
+    links.forEach(g => g.items.forEach(item => { if(POINTS_LINKS.includes(item.href)) item.points = n; }));
+    buildNav();
+    buildMobileNav();
+  }
+  window.cvsSetStatPoints = setStatPoints;
+
   function buildNav(){
     const sidebar = document.getElementById('sidebar');
     if(!sidebar) return;
@@ -43,9 +62,9 @@
       group.items.forEach(item => {
         const active = path === item.href ? ' active' : '';
         const badgeText = item.badge || (item.soon ? 'SOON' : '');
-        const badge = badgeText
+        const badge = (badgeText
           ? `<span style="font-family:JetBrains Mono,monospace;font-size:0.55rem;letter-spacing:0.08em;color:var(--rust-bright);margin-left:auto;padding:0.1rem 0.4rem;border:1px solid var(--rust);opacity:0.8;">${badgeText}</span>`
-          : '';
+          : '') + pointsBadge(item, !badgeText);
 
         if(item.disabled){
           html += `
@@ -81,6 +100,9 @@
       const soonBadge = badgeText
         ? `<span style="font-family:JetBrains Mono,monospace;font-size:0.44rem;color:var(--rust-bright);display:block;letter-spacing:0.04em;">${badgeText}</span>`
         : '';
+      const mobilePoints = item.points > 0 && !item.disabled
+        ? `<span class="nav-points" title="${item.points} unspent stat point${item.points === 1 ? '' : 's'}" style="font-family:JetBrains Mono,monospace;font-size:0.5rem;color:var(--bg,#111);background:var(--brass,#c9a45c);border-radius:999px;padding:0 0.3rem;display:inline-block;">${item.points}</span>`
+        : '';
 
       if(item.disabled){
         return `
@@ -94,6 +116,7 @@
         <a class="mn-item${active}" href="${item.href}">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">${item.icon}</svg>
           ${item.label}
+          ${mobilePoints}
         </a>`;
     }).join('');
 
@@ -175,7 +198,11 @@
   function loadLocation(){
     fetch('/api/me', { credentials: 'same-origin' })
       .then(r => r.ok ? r.json() : null)
-      .then(me => { if (me) applyLocation(me.location); })
+      .then(me => {
+        if (!me) return;
+        applyLocation(me.location);
+        if (me.stats) setStatPoints(me.stats.statPoints);
+      })
       .catch(() => {});
   }
 

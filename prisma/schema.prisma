@@ -286,6 +286,9 @@ model GoldSnapshot {
 model GoldLedger {
   id           Int      @id @default(autoincrement())
   userId       Int
+  // D-029: set on rows about a House vault (admin vault edit, admin disband);
+  // NULL on rows about a player's own gold.
+  houseId      Int?
   amount       Int
   source       String
   ref          String?
@@ -295,6 +298,7 @@ model GoldLedger {
   @@index([userId, createdAt])
   @@index([source, createdAt])
   @@index([createdAt])
+  @@index([houseId, createdAt])
 }
 
 // One row per store purchase (General Store and city shops), for the daily

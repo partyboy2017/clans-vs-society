@@ -506,8 +506,8 @@
     <!-- STAT POINTS BANNER -->
     <div class="statpoints-banner" id="statpoints-banner">
       <div>
-        <div class="sp-text" id="statpoints-text">— STAT POINTS AVAILABLE</div>
-        <div class="sp-sub">Click + next to a stat below to spend them.</div>
+        <div class="sp-text" id="statpoints-text">You have — unspent stat points, lord.</div>
+        <div class="sp-sub">Click + next to a stat below to spend them, or <a href="/skills" style="color:var(--brass);">learn skills</a>.</div>
       </div>
     </div>
 
@@ -533,7 +533,7 @@
     <div class="grid-1">
 
       <!-- STATS -->
-      <div class="panel">
+      <div class="panel" id="combat-stats">
         <div class="panel-title">Combat Stats</div>
         <div class="stat-row">
           <span class="stat-name">
@@ -732,12 +732,23 @@
     }
   }
 
+  // D-035: "You have N unspent stat points, lord."
+  function statPointsLine(n){
+    return `You have ${n} unspent stat point${n === 1 ? '' : 's'}, lord.`;
+  }
+  // D-036: several levels at once read "+N levels — you have reached Level X!"
+  function levelUpTitle(data){
+    const n = data.levelsGained || 1;
+    return n > 1 ? `+${n} levels — you have reached Level ${data.newLevel}!` : `You have reached Level ${data.newLevel}!`;
+  }
+
   function updateStatPointUI(statPoints){
+    if (window.cvsSetStatPoints) window.cvsSetStatPoints(statPoints);
     const banner = document.getElementById('statpoints-banner');
     const btns = document.querySelectorAll('.spend-btn');
     if(statPoints > 0){
       banner.classList.add('show');
-      document.getElementById('statpoints-text').textContent = `${statPoints} STAT POINT${statPoints !== 1 ? 'S' : ''} AVAILABLE`;
+      document.getElementById('statpoints-text').textContent = statPointsLine(statPoints);
       btns.forEach(b => b.classList.add('visible'));
     } else {
       banner.classList.remove('show');
@@ -810,11 +821,11 @@
 
       if(data.leveledUp){
         const banner = document.getElementById('levelup-banner');
-        document.getElementById('levelup-title').textContent = `You have reached Level ${data.newLevel}!`;
+        document.getElementById('levelup-title').textContent = levelUpTitle(data);
         banner.classList.add('show');
         const pts = data.statPointsGained || 3;
-        addLog(`<span class="levelup">⚔ Level ${data.newLevel} achieved! You have been granted ${pts} stat points.</span>`);
-        showToast(`Level ${data.newLevel}! ${pts} stat points awarded.`, true);
+        addLog(`<span class="levelup">⚔ ${levelUpTitle(data)} ${pts} stat points awarded.</span>`);
+        showToast(`${levelUpTitle(data)} ${pts} stat points awarded.`, true);
         setTimeout(() => banner.classList.remove('show'), 6000);
       }
 

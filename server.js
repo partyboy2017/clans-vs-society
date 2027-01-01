@@ -13,6 +13,11 @@ const prisma = new PrismaClient();
 
 // Behind Railway's proxy — needed so req.ip is the player's real IP (login log).
 app.set('trust proxy', 1);
+// Routes match only their exact path: /house, not /House or /house/. Every
+// other spelling is sent to the real path (or refused) before any route runs;
+// see "Page access" below.
+app.set('case sensitive routing', true);
+app.set('strict routing', true);
 
 // Thin wrapper kept around console.error so error-logging call sites don't
 // need to change again once Sentry (or similar) gets added back later.
@@ -431,17 +436,53 @@ async function hasSkill(userId, skillKey) {
 
 app.use(express.json());
 
+// ─── Page access ──────────────────────────────────────────────────────────────
 // Every game page is served by a guarded route below (/training, /raids, …)
-// that checks sign-in and character creation. express.static would also serve
-// the same files as /training.html etc., skipping those checks, so send any
-// raw page URL to its clean route instead (keeping the query string).
-app.get(/^\/([a-z-]+)\.html$/, (req, res) => {
-  const page = req.params[0];
-  const query = req.originalUrl.slice(req.path.length);
-  const target = page === 'index' ? '/' : page === 'city' ? '/realm-map' : `/${page}`;
-  res.redirect(target + query);
+// that checks sign-in, character creation, travel and locked features. Those
+// checks, and the gates further down, compare paths exactly, so the path is
+// put into one plain form before anything else sees it: decoded, lower case,
+// single slashes, no trailing slash or dot, and no ".html". A page requested
+// any other way (/House, /house/, /%68ouse, //house, /house.html) is redirected
+// to its plain path, where the normal checks run; an API call spelled any
+// other way is refused with a 404. Files in public/ (css, js, images) are
+// served as they are; the .html pages themselves are never served directly.
+const STATIC_FILE = /\.(css|js|mjs|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|otf|txt)$/i;
+
+function canonicalPath(raw) {
+  let p;
+  try { p = decodeURIComponent(raw); } catch { return null; }
+  if (/[\0\\]/.test(p)) return null;
+  p = path.posix.normalize(p.toLowerCase()).replace(/[\s.\/]+$/, '');
+  const page = p.match(/^(.*)\.html$/);
+  if (page) p = page[1] === '/index' ? '/' : page[1] === '/city' ? '/realm-map' : page[1];
+  return p || '/';
+}
+
+app.use((req, res, next) => {
+  const raw = req.path;
+  const isApi = /^\/+api(\/|$)/i.test(raw);
+  if (!isApi && STATIC_FILE.test(raw)) return next(); // a file: served (or 404) below
+  const canon = canonicalPath(raw);
+  if (canon === raw) return next();
+  if (canon && !isApi && (req.method === 'GET' || req.method === 'HEAD')) {
+    return res.redirect(canon + req.originalUrl.slice(raw.length));
+  }
+  res.status(404).json({ error: 'Not found' });
 });
-app.use(express.static(path.join(__dirname, 'public')));
+
+// Static files: only real assets, by extension, checked on the decoded path
+// too (so no "page.html" under any spelling). No directory index: "/" is the
+// sign-in page route below.
+const serveStatic = express.static(path.join(__dirname, 'public'), { index: false, redirect: false });
+app.use((req, res, next) => {
+  let decoded;
+  try { decoded = decodeURIComponent(req.path); } catch { return next(); }
+  if (!STATIC_FILE.test(req.path) || !STATIC_FILE.test(decoded) || /\.html?\b/i.test(decoded)) return next();
+  serveStatic(req, res, next);
+});
+app.get('/', (req, res) => {
+  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+});
 app.use(session({
   store: new pgSession({
     conString: process.env.DATABASE_URL,
@@ -485,21 +526,21 @@ const LOCKED_FEATURES = new Set(
     .split(',').map(f => f.trim()).filter(Boolean)
 );
 const FEATURE_PAGES = { '/house': 'house', '/market': 'market', '/achievements': 'achievements' };
-function lockedFeatureForApi(p) {
-  if (p === '/house' || p.startsWith('/house/') || p === '/houses') return 'house';
-  if (p.startsWith('/market/')) return 'market';
-  return null;
-}
+const FEATURE_APIS  = { house: ['/api/house', '/api/houses'], market: ['/api/market'] };
 const featureLocked = (req, feature) => feature && LOCKED_FEATURES.has(feature) && !req.user?.isAdmin;
 
-app.use((req, res, next) => {
-  if (req.method !== 'GET' || !featureLocked(req, FEATURE_PAGES[req.path])) return next();
-  res.redirect('/dashboard');
-});
-app.use('/api', (req, res, next) => {
-  if (!req.isAuthenticated() || !featureLocked(req, lockedFeatureForApi(req.path))) return next();
-  res.status(403).json({ error: 'This part of the realm opens soon.', comingSoon: true });
-});
+// The guards are registered on the same paths as the pages and APIs they
+// protect, so any request that reaches one of those routes meets its guard
+// first (app.use on a path also covers everything under it: /api/house/join).
+for (const [page, feature] of Object.entries(FEATURE_PAGES)) {
+  app.get(page, (req, res, next) => (featureLocked(req, feature) ? res.redirect('/dashboard') : next()));
+}
+for (const [feature, paths] of Object.entries(FEATURE_APIS)) {
+  app.use(paths, (req, res, next) => {
+    if (!req.isAuthenticated() || !featureLocked(req, feature)) return next();
+    res.status(403).json({ error: 'This part of the realm opens soon.', comingSoon: true });
+  });
+}
 
 // ─── On the road ──────────────────────────────────────────────────────────────
 // While a lord is traveling, the journey is all they get: every game page
@@ -522,8 +563,7 @@ async function travelingTo(req) {
   return s?.travelDestination || null;
 }
 
-app.use(async (req, res, next) => {
-  if (req.method !== 'GET' || !(TRAVEL_BLOCKED_PAGES.has(req.path) || req.path.startsWith('/city/'))) return next();
+app.get([...TRAVEL_BLOCKED_PAGES, '/city/:cityId'], async (req, res, next) => {
   try {
     const dest = await travelingTo(req);
     if (!dest) return next();
@@ -563,8 +603,7 @@ async function remoteCityOf(req) {
   return s && !s.travelDestination ? (s.currentCityId || null) : null;
 }
 
-app.use(async (req, res, next) => {
-  if (req.method !== 'GET' || !AURELIA_ONLY_PAGES.has(req.path)) return next();
+app.get([...AURELIA_ONLY_PAGES], async (req, res, next) => {
   try {
     const city = await remoteCityOf(req);
     if (!city) return next();

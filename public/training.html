@@ -321,7 +321,7 @@
 
       if(data.leveledUp){
         addLog(`<span class="levelup">⚔ ${levelUpText(data)}</span>`);
-        showToast(`Level ${data.newLevel}! ${data.statPointsGained || 3} stat points awarded.`);
+        showToast(levelUpText(data), true);
       }
 
       cooldowns[stat] = { remainingMs: COOLDOWN_MS, fetchedAt: Date.now(), notified: false };

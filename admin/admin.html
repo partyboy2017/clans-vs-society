@@ -617,8 +617,8 @@
         }
         if(d){
           if(!confirm('Disband this house? All members are removed and the house vault gold is lost. This cannot be undone.')) return;
-          await api(`/api/admin/houses/${d.dataset.hdisband}/disband`, {});
-          toast('House disbanded'); viewHouses(view);
+          const r = await api(`/api/admin/houses/${d.dataset.hdisband}/disband`, {});
+          toast(r.goldLost ? `House disbanded · ${num(r.goldLost)} vault gold lost` : 'House disbanded'); viewHouses(view);
         }
       } catch(err){ toast(err.message, true); }
     });
@@ -821,7 +821,7 @@
           <div class="tile alert"><div class="tile-label">Destroyed, ${gd.days}d</div><div class="tile-value">${num(destroyed)}</div></div>
           <div class="tile"><div class="tile-label">Net, ${gd.days}d</div><div class="tile-value">${signed(created - destroyed)}</div></div>
         </div>
-        <div class="sec-note">Per day: gold created (green) and destroyed (red). Gold moved between players (PvP, market, house vaults) is not counted here. Admin edits count by their sign.</div>
+        <div class="sec-note">Per day: gold created (green) and destroyed (red). Gold moved between players (PvP, market, house vaults) is not counted here. Admin edits (of players or house vaults) count by their sign. Vault gold lost when an admin disbands a house counts as destroyed.</div>
         ${pairChart(Object.values(perDay))}
         <div style="margin-top:1rem">${table(
           '<th>Source</th><th>Type</th><th class="num">Gold</th><th class="num hide-sm">Events</th><th class="num hide-sm">Players</th><th class="num" title="Gold from this source divided by all players\' playtime">Per hour (all play)</th><th class="num" title="Gold from this source divided by the playtime of the players who earned it">Per hour (earners)</th>',
@@ -890,7 +890,29 @@
         <div class="panel-title">Level history backfill</div>
         <div class="sec-note">Copies past "Reached Level N" entries from the activity log into the level history. Run it once after deploying. Running it again adds nothing new. It is recorded in the audit log.</div>
         <button class="btn-a" id="an-backfill">Backfill level history</button>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title">Database defaults</div>
+        <div class="sec-note">Compares the live database's column defaults for player stats with what the code expects. Read only: it changes nothing.</div>
+        <button class="btn-a" id="an-defaults">Check database defaults</button>
+        <div id="an-defaults-out" style="margin-top:0.8rem"></div>
       </div>`;
+
+    $('#an-defaults').addEventListener('click', async () => {
+      const out = $('#an-defaults-out');
+      out.innerHTML = '<span class="muted small">Checking…</span>';
+      try {
+        const r = await api('/api/admin/db/stats-defaults');
+        const show = v => v == null ? '(none)' : v;
+        out.innerHTML = r.ok
+          ? `<div class="small">All ${num(r.checked)} Stats columns match.</div>`
+          : `<div class="small" style="color:var(--rust-bright);margin-bottom:0.4rem">${r.differences.length} difference${r.differences.length === 1 ? '' : 's'}:</div>
+             <table class="t"><thead><tr><th>Column</th><th>Expected</th><th>In the database</th></tr></thead><tbody>
+             ${r.differences.map(d => `<tr><td class="mono small">${esc(d.column)}</td><td class="mono small">${esc(show(d.expected))}</td><td class="mono small">${esc(show(d.actual))}</td></tr>`).join('')}
+             </tbody></table>`;
+      } catch(err){ out.innerHTML = ''; toast(err.message, true); }
+    });
 
     $('#an-backfill').addEventListener('click', async () => {
       if(!confirm('Copy past level-ups from the activity log into the level history?')) return;
@@ -924,7 +946,7 @@
     const lbox = $('#pa-ledger', box);
     function drawLedger(d){
       lbox.innerHTML = d.entries.length ? `<div class="scroll-list"><table class="t"><thead><tr><th>When</th><th>Source</th><th class="num">Change</th><th class="num">Balance</th><th class="hide-sm">Ref</th></tr></thead><tbody>
-        ${d.entries.map(e => `<tr><td class="mono small" title="${esc(full(e.createdAt))}">${new Date(e.createdAt).toLocaleString([], { month:'short', day:'numeric', hour:'numeric', minute:'2-digit' })}</td><td class="small">${esc(e.source)}</td>
+        ${d.entries.map(e => `<tr><td class="mono small" title="${esc(full(e.createdAt))}">${new Date(e.createdAt).toLocaleString([], { month:'short', day:'numeric', hour:'numeric', minute:'2-digit' })}</td><td class="small">${esc(e.source)}${e.houseId ? ` <span class="chip" title="A change to house vault #${esc(e.houseId)}, not this player's own gold">vault</span>` : ''}</td>
           <td class="num" style="color:${e.amount > 0 ? 'var(--green-bright)' : 'var(--rust-bright)'}">${signed(e.amount)}</td><td class="num">${num(e.balanceAfter)}</td><td class="mono small muted hide-sm">${esc(e.ref || '')}</td></tr>`).join('')}
         </tbody></table></div>` : '<div class="muted small">No gold changes recorded.</div>';
       if(d.total > d.pageSize) lbox.appendChild(pager(d, p => api('/api/admin/analytics/player/' + id + '/ledger?page=' + p).then(drawLedger).catch(err => toast(err.message, true))));

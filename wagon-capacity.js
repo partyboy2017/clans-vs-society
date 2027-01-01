@@ -39,8 +39,12 @@ const WAGON_CAPACITY = {
   4: 1000,  // Royal Caravan
 };
 const WAGON_NAMES = { 0: 'On foot', 1: 'Basic Wagon', 2: 'Reinforced Wagon', 3: 'Swift Wagon', 4: 'Royal Caravan' };
-// Storehouse size limit (total items). null = unlimited for now (owner question).
-const STASH_CAPACITY = null;
+// Storehouse size limit, total items across every item (D-049 a). Deposits
+// that would pass it are refused. Items coming back from the market (mode
+// 'overflow') are the one exception: if they fit neither the packs nor the
+// Storehouse they still go to the Storehouse, past this limit, because items
+// are never destroyed. A lord over the limit can't deposit until back under it.
+const STASH_CAPACITY = 1000;
 
 function carryCapacity(tier) {
   const t = Number(tier) || 0;
@@ -114,7 +118,8 @@ async function putInStash(tx, userId, itemId, qty) {
 //   'all'      — purchases: all of it fits or throws { code: 'CARRY_FULL', need, ...status }.
 //   'force'    — admin: add everything; overBy says how far past the limit.
 //   'overflow' — items coming back from the market: what fits goes to the
-//                Inventory, the rest to the Storehouse (never destroyed).
+//                Inventory, the rest to the Storehouse (never destroyed; this
+//                may take the Storehouse past STASH_CAPACITY — see above).
 // Returns { taken, left, stashed, carried, capacity, free, overBy, ... }.
 async function giveItems(tx, userId, entries, { mode = 'partial' } = {}) {
   const st = await lockCarry(tx, userId);
@@ -152,7 +157,7 @@ async function depositToStash(tx, userId, itemId, qty) {
   if (have < qty) throw { code: 'NOT_ENOUGH', have };
   if (STASH_CAPACITY !== null) {
     const inStash = await stashCount(tx, userId);
-    if (inStash + qty > STASH_CAPACITY) throw { code: 'STASH_FULL', capacity: STASH_CAPACITY, free: Math.max(0, STASH_CAPACITY - inStash) };
+    if (inStash + qty > STASH_CAPACITY) throw { code: 'STASH_FULL', need: qty, stored: inStash, capacity: STASH_CAPACITY, free: Math.max(0, STASH_CAPACITY - inStash) };
   }
   let rest = qty;
   for (const r of rows) {
@@ -192,6 +197,15 @@ async function stashContents(db, userId) {
   return rows.map(r => ({ ...r, itemId: Number(r.itemId), quantity: Number(r.quantity), basePrice: Number(r.basePrice) }));
 }
 
+// "The Storehouse has room for 12 more items, lord (988 / 1,000)."
+function stashFullMessage(info) {
+  const fmt = v => Number(v).toLocaleString('en-US');
+  const where = `(${fmt(info.stored)} / ${fmt(info.capacity)})`;
+  if (info.stored > info.capacity) return `The Storehouse is over its limit ${where}. Take items out before storing more, lord.`;
+  if (!info.free) return `The Storehouse is full ${where}. Take items out before storing more, lord.`;
+  return `Not enough room in the Storehouse for ${fmt(info.need)}, lord. Room for ${fmt(info.free)} more ${where}.`;
+}
+
 function carryFullMessage(info) {
   const where = info.wagonTier ? `your ${info.wagonName}` : 'your packs (on foot)';
   if (info.over) return `You are carrying ${info.carried} items, over the ${info.capacity} that ${where} can hold. Sell, use or store items first, lord.`;
@@ -207,5 +221,5 @@ module.exports = {
   WAGON_CAPACITY, STASH_CAPACITY, carryCapacity, wagonName,
   carriedCount, stashCount, carryStatus, lockCarry, atHome,
   putInInventory, putInStash, giveItems, depositToStash, withdrawFromStash, stashContents,
-  carryFullMessage, leftBehindLine,
+  carryFullMessage, stashFullMessage, leftBehindLine,
 };

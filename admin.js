@@ -22,6 +22,43 @@ const LAST_SEEN_THROTTLE_MS = 60 * 1000;          // write lastSeenAt at most on
 const SNAPSHOT_INTERVAL_MS = 60 * 60 * 1000;      // hourly gold snapshots
 const SNAPSHOT_KEEP_DAYS   = 14;
 const ERROR_KEEP_DAYS      = 30;
+
+// Column defaults of "Stats" as schema.prisma declares them (D-021). Every
+// other column should have no default. "id" is a serial (a sequence default).
+const STATS_DEFAULTS = {
+  id: 'autoincrement()',
+  level: '1', xp: '0', statPoints: '0',
+  strength: '0', defense: '0', speed: '0', dexterity: '0', intelligence: '0',
+  health: '100', maxHealth: '100', energy: '100', maxEnergy: '100',
+  gold: '0', hasWagon: 'false', wagonTier: '0', inJail: 'false', inHospital: 'false',
+};
+
+// Postgres writes defaults like "100", "false", "'5'::integer" or
+// "nextval('"Stats_id_seq"'::regclass)". Reduce them to a plain value.
+function normDefault(d) {
+  if (d == null) return null;
+  let v = String(d).trim();
+  if (/^nextval\(/i.test(v)) return 'autoincrement()';
+  v = v.replace(/::[a-z ]+(\(\d+\))?$/i, '');
+  v = v.replace(/^'(.*)'$/, '$1');
+  if (/^\(?-?\d+\)?$/.test(v)) v = String(Number(v.replace(/[()]/g, '')));
+  return v.toLowerCase() === 'true' || v.toLowerCase() === 'false' ? v.toLowerCase() : v;
+}
+
+// rows: [{ column, default }] from information_schema. Returns
+// { ok, checked, differences: [{ column, expected, actual }] }.
+function compareStatsDefaults(rows) {
+  const live = new Map(rows.map(r => [r.column, normDefault(r.default)]));
+  const differences = [];
+  for (const [column, expected] of Object.entries(STATS_DEFAULTS)) {
+    if (!live.has(column)) differences.push({ column, expected, actual: '(column missing)' });
+    else if (live.get(column) !== expected) differences.push({ column, expected, actual: live.get(column) });
+  }
+  for (const [column, actual] of live) {
+    if (!(column in STATS_DEFAULTS) && actual !== null) differences.push({ column, expected: null, actual });
+  }
+  return { ok: differences.length === 0, checked: live.size, differences };
+}
 const PAGE_SIZE            = 50;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -738,11 +775,22 @@ function registerAdminRoutes(app, { prisma, logError, validate, CLASSES }) {
     }));
   }));
 
+  // A change to the vault gold is written to the gold history (D-029) in the
+  // same transaction, as the difference from the vault's gold at that moment
+  // (the House row is locked first, so a deposit in between can't skew it).
   app.post('/api/admin/houses/:houseId', validate(adminSchemas.house), h(async (req, res) => {
     const houseId = parseInt(req.params.houseId, 10);
-    const before = await prisma.house.findUnique({ where: { id: houseId } });
-    if (!before) throw fail(404, 'House not found');
-    const house = await prisma.house.update({ where: { id: houseId }, data: req.body });
+    if (!Number.isInteger(houseId) || houseId <= 0) throw fail(400, 'Bad house id');
+    const { before, house } = await prisma.$transaction(async tx => {
+      const locked = await tx.$queryRaw`SELECT "gold" FROM "House" WHERE "id" = ${houseId} FOR UPDATE`;
+      const before = await tx.house.findUnique({ where: { id: houseId } });
+      if (!locked[0] || !before) throw fail(404, 'House not found');
+      const house = await tx.house.update({ where: { id: houseId }, data: req.body });
+      if (req.body.gold !== undefined) {
+        await analytics.recordHouseGold(tx, houseId, before.leaderId, house.gold - Number(locked[0].gold), 'house_vault_admin', `admin:${req.user.id}`);
+      }
+      return { before, house };
+    });
     const changed = Object.keys(req.body).filter(k => before[k] !== req.body[k]);
     await audit(req, 'edit_house', before.leaderId, {
       house: before.name,
@@ -768,16 +816,39 @@ function registerAdminRoutes(app, { prisma, logError, validate, CLASSES }) {
     res.json({ ok: true });
   }));
 
+  // The vault gold is lost (it goes to no one), so it is written to the gold
+  // history as destroyed (house_disband, D-029): the vault is emptied, the row
+  // recorded with balanceAfter 0, then the house is deleted, all in one
+  // transaction with the House row locked.
   app.post('/api/admin/houses/:houseId/disband', h(async (req, res) => {
     const houseId = parseInt(req.params.houseId, 10);
-    const house = await prisma.house.findUnique({ where: { id: houseId }, include: { _count: { select: { members: true } } } });
-    if (!house) throw fail(404, 'House not found');
-    await prisma.$transaction([
-      prisma.houseMember.deleteMany({ where: { houseId } }),
-      prisma.house.delete({ where: { id: houseId } }),
-    ]);
+    if (!Number.isInteger(houseId) || houseId <= 0) throw fail(400, 'Bad house id');
+    const house = await prisma.$transaction(async tx => {
+      const locked = await tx.$queryRaw`SELECT "gold" FROM "House" WHERE "id" = ${houseId} FOR UPDATE`;
+      const house = await tx.house.findUnique({ where: { id: houseId }, include: { _count: { select: { members: true } } } });
+      if (!locked[0] || !house) throw fail(404, 'House not found');
+      const gold = Number(locked[0].gold) || 0;
+      if (gold !== 0) {
+        await tx.$executeRaw`UPDATE "House" SET "gold" = 0 WHERE "id" = ${houseId}`;
+        await analytics.recordHouseGold(tx, houseId, house.leaderId, -gold, 'house_disband', `admin:${req.user.id}`);
+      }
+      await tx.houseMember.deleteMany({ where: { houseId } });
+      await tx.house.delete({ where: { id: houseId } });
+      return { ...house, gold };
+    });
     await audit(req, 'disband_house', house.leaderId, { house: house.name, members: house._count.members, gold: house.gold });
-    res.json({ ok: true });
+    res.json({ ok: true, goldLost: house.gold });
+  }));
+
+  // ── Database defaults check (D-021), read only ──
+  // Compares the live column defaults of "Stats" with schema.prisma.
+  app.get('/api/admin/db/stats-defaults', requireAdmin, h(async (req, res) => {
+    const rows = await prisma.$queryRaw`
+      SELECT column_name AS "column", column_default AS "default"
+      FROM information_schema.columns
+      WHERE table_schema = current_schema() AND table_name = 'Stats'
+      ORDER BY ordinal_position`;
+    res.json(compareStatsDefaults(rows));
   }));
 
   // ── Errors ──
@@ -887,4 +958,6 @@ module.exports = {
   startBackgroundJobs,
   registerAdminRoutes,
   registerAnnouncementRoute,
+  STATS_DEFAULTS,
+  compareStatsDefaults,
 };

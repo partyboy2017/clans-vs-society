@@ -1916,7 +1916,9 @@ async function expireListings() {
         const gone = await tx.listing.deleteMany({ where: { id: l.id } });
         if (gone.count === 0) return false; // someone else handled it
         // Carry limit (D-048): what fits goes back to the inventory, the rest
-        // to the Storehouse in Aurelia. Nothing is lost.
+        // to the Storehouse in Aurelia. Nothing is lost: if the Storehouse is
+        // full too, the items still go in, past its 1,000 limit (D-049 a).
+        // The lord then can't store more until back under it.
         return carry.giveItems(tx, l.sellerId, [{ itemId: l.itemId, name: l.item.name, qty: l.quantity }], { mode: 'overflow' });
       });
       if (returned) {
@@ -2288,6 +2290,7 @@ app.get('/api/stash', async (req, res) => {
     res.json({
       atHome: carry.atHome(st), items,
       stored: items.reduce((t, i) => t + i.quantity, 0), stashCapacity: carry.STASH_CAPACITY,
+      stashFree: carry.STASH_CAPACITY == null ? null : Math.max(0, carry.STASH_CAPACITY - items.reduce((t, i) => t + i.quantity, 0)),
       carry: await carry.carryStatus(prisma, req.user.id),
     });
   } catch (e) {
@@ -2300,7 +2303,7 @@ function stashError(res, e, itemName) {
   if (e && e.code === 'NOT_HOME')   return res.status(400).json({ error: 'The Storehouse is in Aurelia. Return there to use it, lord.', notHome: true });
   if (e && e.code === 'NOT_ENOUGH') return res.status(400).json({ error: `Not enough ${itemName || 'of that item'}.` });
   if (e && e.code === 'CARRY_FULL') return res.status(400).json({ error: carry.carryFullMessage(e), carryFull: true, carried: e.carried, capacity: e.capacity, free: e.free });
-  if (e && e.code === 'STASH_FULL') return res.status(400).json({ error: `The Storehouse is full. Room for ${e.free} more.`, stashFull: true });
+  if (e && e.code === 'STASH_FULL') return res.status(400).json({ error: carry.stashFullMessage(e), stashFull: true, stored: e.stored, stashCapacity: e.capacity, stashFree: e.free });
   if (e && e.code === 'NO_STATS')   return res.status(400).json({ error: 'Finish creating your character first.' });
   return null;
 }

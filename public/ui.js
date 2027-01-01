@@ -88,10 +88,17 @@ let _levelCap = null;
 function xpCapText(level, xp) {
   return `Level ${level} — max. Banked XP: ${Number(xp || 0).toLocaleString('en-US')}`;
 }
-// Stat points line for a level-up response (several levels can come at once).
+// Level-up line for a level-up response (several levels can come at once, D-036):
+// "You have reached Level 7! 3 stat points awarded." or
+// "+3 levels — you have reached Level 9! 9 stat points awarded."
+function levelUpTitle(data) {
+  const n = data.levelsGained || 1;
+  return n > 1 ? `+${n} levels — you have reached Level ${data.newLevel}!` : `You have reached Level ${data.newLevel}!`;
+}
 function levelUpText(data) {
   const pts = data.statPointsGained || 3;
-  return `Level ${data.newLevel} achieved! ${pts} stat points awarded.`;
+  if (window.cvsSetStatPoints && data.statPoints != null) window.cvsSetStatPoints(data.statPoints);
+  return `${levelUpTitle(data)} ${pts} stat points awarded.`;
 }
 
 /* ---------- Jail / hospital countdown banners ---------- */

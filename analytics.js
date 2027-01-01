@@ -4,14 +4,20 @@
 //   recordGold(db, userId, amount, source, ref)  — one GoldLedger row per gold change
 //   recordLevelUp(db, userId, level, signupAt)   — one LevelUp row per level gained
 //   recordPlaytime(prisma, userId, prevMs, nowMs) — adds active seconds to PlayDay
-//   pruneAnalytics(prisma)                        — retention, run by the hourly job
+//   recordHouseGold(db, houseId, userId, amount, source, ref) — one GoldLedger row per vault change made outside a purse
+//   pruneAnalytics(prisma)                        — retention, run by the hourly job (nothing is pruned now, D-028)
 //   registerAnalyticsRoutes(app, deps)            — /api/admin/analytics/* (admins only)
 //
 // Gold ledger: every change to a player's gold (Stats.gold) writes one row in
 // the same database transaction as the change. If the ledger write fails, the
 // game action fails and rolls back, so the ledger and the balances never drift
-// apart. House vault gold (House.gold) is not a player balance and is only
-// ledgered when it moves into or out of a player's purse.
+// apart. House vault gold (House.gold) is not a player balance. It is ledgered
+// when it moves into or out of a player's purse (a purse row, houseId NULL),
+// and when it changes without a purse being involved (D-029): an admin edit of
+// the vault (house_vault_admin) and vault gold lost when an admin disbands the
+// house (house_disband). Those vault rows set houseId, put the house's Lord in
+// userId, the acting admin in ref ("admin:<id>") and the vault's gold after the
+// change in balanceAfter. A player's purse history is the rows with houseId NULL.
 //
 // Playtime: admin.js writes User.lastSeenAt at most once a minute per player,
 // on any signed-in request. When two of those writes are at most
@@ -22,9 +28,10 @@
 
 // ─── Settings ─────────────────────────────────────────────────────────────────
 
-const GOLD_LEDGER_KEEP_DAYS = 180;  // GoldLedger rows older than this are deleted (D-028)
-const PLAY_DAY_KEEP_DAYS    = 180;  // PlayDay rows older than this are deleted (D-028)
-// LevelUp rows are kept forever (one row per player per level, so it stays small).
+// Retention in days; null = keep forever. D-028 (owner: C): all analytics
+// history is kept forever. LevelUp rows are always kept (one per player per level).
+const GOLD_LEDGER_KEEP_DAYS = null;
+const PLAY_DAY_KEEP_DAYS    = null;
 
 const PLAYTIME_GAP_MS      = 150 * 1000; // presence writes further apart than this = a break
 const PLAYTIME_CAP_SECONDS = 120;        // most a single gap can add
@@ -56,6 +63,8 @@ const GOLD_SOURCES = {
   market_sell:     { kind: 'transfer', label: 'Market: sold' },
   house_vault_in:  { kind: 'transfer', label: 'Put into a house vault' },
   house_vault_out: { kind: 'transfer', label: 'Taken from a house vault' },
+  house_disband:   { kind: 'sink',     label: 'Vault gold lost: house disbanded by an admin' },
+  house_vault_admin: { kind: 'admin',  label: 'Admin edit of a house vault' },
   admin_edit:      { kind: 'admin',    label: 'Admin edit' },
   other:           { kind: 'admin',    label: 'Other' },
 };
@@ -78,6 +87,23 @@ function recordGold(db, userId, amount, source, ref = null) {
     INSERT INTO "GoldLedger" ("userId", "amount", "source", "ref", "balanceAfter", "createdAt")
     SELECT ${userId}, ${amt}, ${src}, ${r}, s."gold", ${new Date()}
     FROM "Stats" s WHERE s."userId" = ${userId}`;
+}
+
+// Records one change to a House vault's gold that no purse is part of (D-029):
+// house_vault_admin (admin edit) or house_disband (vault gold lost when an
+// admin disbands the house). Call it inside the same transaction, after the
+// House update; balanceAfter is the vault's gold read in the same statement.
+// userId = the house's Lord (so the row sits with a player, like admin_edit
+// rows do), ref = who did it, e.g. "admin:7". Returns null when amount is 0.
+function recordHouseGold(db, houseId, userId, amount, source, ref = null) {
+  const amt = Math.trunc(Number(amount) || 0);
+  if (!amt) return null;
+  const src = Object.prototype.hasOwnProperty.call(GOLD_SOURCES, source) ? source : 'other';
+  const r = ref == null ? null : String(ref).slice(0, 200);
+  return db.$executeRaw`
+    INSERT INTO "GoldLedger" ("userId", "houseId", "amount", "source", "ref", "balanceAfter", "createdAt")
+    SELECT ${userId}, h."id", ${amt}, ${src}, ${r}, h."gold", ${new Date()}
+    FROM "House" h WHERE h."id" = ${houseId}`;
 }
 
 // Records that a player reached `level` for the first time. A player who
@@ -116,11 +142,16 @@ function recordPlaytime(prisma, userId, prevMs, nowMs) {
 
 // ─── Retention ────────────────────────────────────────────────────────────────
 
+// A table with a null keep-days setting is never pruned (D-028: forever).
 async function pruneAnalytics(prisma) {
-  const ledgerCut = new Date(Date.now() - GOLD_LEDGER_KEEP_DAYS * 864e5);
-  const dayCut    = utcDay(Date.now() - PLAY_DAY_KEEP_DAYS * 864e5);
-  await prisma.$executeRaw`DELETE FROM "GoldLedger" WHERE "createdAt" < ${ledgerCut}`;
-  await prisma.$executeRaw`DELETE FROM "PlayDay" WHERE "day" < ${dayCut}::date`;
+  if (GOLD_LEDGER_KEEP_DAYS != null) {
+    const ledgerCut = new Date(Date.now() - GOLD_LEDGER_KEEP_DAYS * 864e5);
+    await prisma.$executeRaw`DELETE FROM "GoldLedger" WHERE "createdAt" < ${ledgerCut}`;
+  }
+  if (PLAY_DAY_KEEP_DAYS != null) {
+    const dayCut = utcDay(Date.now() - PLAY_DAY_KEEP_DAYS * 864e5);
+    await prisma.$executeRaw`DELETE FROM "PlayDay" WHERE "day" < ${dayCut}::date`;
+  }
 }
 
 // ─── Admin routes ─────────────────────────────────────────────────────────────
@@ -334,7 +365,7 @@ function registerAnalyticsRoutes(app, { prisma, requireAdmin, h, fail, audit }) 
         WHERE "userId" = ${id} AND "day" >= ${sinceDay()}::date ORDER BY "day"`,
       prisma.$queryRaw`
         SELECT "source", SUM("amount")::bigint AS gold, COUNT(*)::int AS events
-        FROM "GoldLedger" WHERE "userId" = ${id} GROUP BY "source" ORDER BY 2 DESC`,
+        FROM "GoldLedger" WHERE "userId" = ${id} AND "houseId" IS NULL GROUP BY "source" ORDER BY 2 DESC`,
     ]);
     const total = await prisma.$queryRaw`SELECT COALESCE(SUM("seconds"), 0)::bigint AS s FROM "PlayDay" WHERE "userId" = ${id}`;
     res.json({
@@ -354,7 +385,7 @@ function registerAnalyticsRoutes(app, { prisma, requireAdmin, h, fail, audit }) 
     const [count, rows] = await Promise.all([
       prisma.$queryRaw`SELECT COUNT(*)::int AS c FROM "GoldLedger" WHERE "userId" = ${id}`,
       prisma.$queryRaw`
-        SELECT id, "amount", "source", "ref", "balanceAfter", "createdAt" FROM "GoldLedger"
+        SELECT id, "houseId", "amount", "source", "ref", "balanceAfter", "createdAt" FROM "GoldLedger"
         WHERE "userId" = ${id} ORDER BY "createdAt" DESC, id DESC LIMIT ${pageSize} OFFSET ${offset}`,
     ]);
     res.json({ total: count[0]?.c || 0, page, pageSize, entries: rows });
@@ -376,6 +407,7 @@ module.exports = {
   PLAYTIME_CAP_SECONDS,
   BACKFILL_LEVELS_SQL,
   recordGold,
+  recordHouseGold,
   recordLevelUp,
   recordPlaytime,
   playtimeSeconds,

@@ -151,6 +151,7 @@
     const el = document.getElementById('points-count');
     el.textContent = statPoints;
     el.className = 'points-count' + (statPoints === 0 ? ' none' : '');
+    if (window.cvsSetStatPoints) window.cvsSetStatPoints(statPoints);
     document.getElementById('points-hint').textContent = statPoints > 0
       ? 'Click Unlock below to spend points.'
       : 'Earn more by levelling up on the dashboard.';

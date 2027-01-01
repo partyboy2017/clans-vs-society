@@ -270,10 +270,14 @@
     try { data = await fetch('/api/stash').then(r => r.json()); } catch(e){ body.textContent = 'Could not open the Storehouse.'; return; }
     if (data.error) { body.textContent = data.error; return; }
     if (data.carry) renderCarry(data.carry);
+    const fmtN = v => Number(v).toLocaleString('en-US');
+    // "Storehouse 312 / 1,000" (D-049 a)
+    const capLine = data.stashCapacity == null ? `Storehouse ${fmtN(data.stored)} (no limit)` : `Storehouse ${fmtN(data.stored)} / ${fmtN(data.stashCapacity)}`;
     if (!data.atHome) {
-      body.innerHTML = `The Storehouse is in Aurelia. Return there to store or take items. Stored now: ${data.stored} item${data.stored === 1 ? '' : 's'}.`;
+      body.innerHTML = `The Storehouse is in Aurelia. Return there to store or take items. ${capLine}.`;
       return;
     }
+    const stashFree = data.stashCapacity == null ? Infinity : Math.max(0, data.stashCapacity - data.stored);
     const free = myCarry ? Math.max(0, myCarry.capacity - myCarry.carried) : 0;
     // Carried items, one row per item (rows of the same item are added up).
     const carried = new Map();
@@ -281,13 +285,13 @@
       const c = carried.get(inv.itemId) || { name: inv.item.name, qty: 0 };
       c.qty += inv.quantity; carried.set(inv.itemId, c);
     }
-    const cap = data.stashCapacity == null ? 'no limit' : `${data.stored} / ${data.stashCapacity}`;
+    const over = data.stashCapacity != null && data.stored > data.stashCapacity;
     body.innerHTML = `
-      <div style="font-style:normal;margin-bottom:0.8rem;">Stored: ${data.stored} (${cap}). Items here do not count toward what you carry. Taking items out needs room: ${free} free.</div>
+      <div style="font-style:normal;margin-bottom:0.8rem;"><strong>${capLine}</strong>${data.stashCapacity == null ? '' : over ? ` — over the limit by ${fmtN(data.stored - data.stashCapacity)}; take items out before storing more` : ` — room for ${fmtN(stashFree)} more`}. Items here do not count toward what you carry. Taking items out needs room: ${free} free.</div>
       <div class="stash-cols">
         <div>
           <div class="resource-label">Carried — store</div>
-          ${carried.size ? [...carried].map(([id, c]) => stashRow('deposit', id, c.name, c.qty, c.qty)).join('') : '<div class="empty-state">Nothing carried.</div>'}
+          ${carried.size ? [...carried].map(([id, c]) => stashRow('deposit', id, c.name, c.qty, Math.min(c.qty, stashFree))).join('') : '<div class="empty-state">Nothing carried.</div>'}
         </div>
         <div>
           <div class="resource-label">In the Storehouse — take</div>

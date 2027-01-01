@@ -202,6 +202,20 @@
   let currentStats = null;
   let cooldowns = {};
   let tickInterval = null;
+  // Per-station energy cost / XP after class perks (set by /api/training/status).
+  let energyCosts = { strength: 15, defense: 15, speed: 15, dexterity: 15 };
+  let xpGains     = { strength: 8, defense: 8, speed: 8, dexterity: 8 };
+
+  function updatePills(){
+    STATS.forEach(stat => {
+      const station = document.getElementById(`station-${stat}`);
+      if(!station) return;
+      const en = station.querySelector('.cost-pill.energy');
+      const xp = station.querySelector('.cost-pill.xp');
+      if(en) en.textContent = `${energyCosts[stat]} ENERGY`;
+      if(xp) xp.textContent = `+${xpGains[stat]} XP`;
+    });
+  }
 
   function formatCooldown(ms){
     if(ms <= 0) return '';
@@ -225,7 +239,7 @@
       const cd = cooldowns[stat];
       const remainingMs = cd ? Math.max(0, cd.remainingMs - (now - cd.fetchedAt)) : 0;
       const isReady = remainingMs <= 0;
-      const hasEnergy = currentStats.energy >= 15;
+      const hasEnergy = currentStats.energy >= energyCosts[stat];
 
       document.getElementById(`val-${stat}`).textContent = currentStats[stat];
 
@@ -245,7 +259,7 @@
         btn.textContent = 'Not enough energy';
         station.className = 'station';
         fill.style.width = '100%';
-        label.textContent = 'Rest to recover energy.';
+        label.textContent = 'Wait for energy to return.';
       } else {
         btn.className = 'train-btn ready';
         btn.textContent = 'Train ' + stat.charAt(0).toUpperCase() + stat.slice(1);
@@ -278,6 +292,9 @@
     if(!res.ok){ window.location.href = '/'; return; }
     const data = await res.json();
     currentStats = data.stats;
+    if(data.energyCosts) energyCosts = data.energyCosts;
+    if(data.xpGains)     xpGains     = data.xpGains;
+    updatePills();
     const now = Date.now();
     STATS.forEach(stat => {
       cooldowns[stat] = { remainingMs: data.cooldowns[stat].remainingMs, fetchedAt: now, notified: false };
@@ -293,10 +310,14 @@
       const data = await apiPost('/api/training/train', { stat });
 
       currentStats[stat] = data.newValue;
-      currentStats.energy -= 15;
+      currentStats.energy = typeof data.energy === 'number' ? data.energy : currentStats.energy - data.energySpent;
 
       const statName = stat.charAt(0).toUpperCase() + stat.slice(1);
       addLog(`You train at the ${STATION_NAMES[stat]}. <span class="gain">+${data.gain} ${statName}</span> <span class="gain">+${data.xpGain} XP</span> — ${statName} is now ${data.newValue}.`);
+      if(data.manaSurge){
+        addLog(`<span class="gain">Mana Surge — no energy spent.</span>`);
+        showToast('Mana Surge — no energy spent.');
+      }
 
       if(data.leveledUp){
         addLog(`<span class="levelup">⚔ Level ${data.newLevel} achieved! 3 stat points awarded.</span>`);

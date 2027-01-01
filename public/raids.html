@@ -337,10 +337,18 @@
     noteManaSurge(data);
     if(data.won){
       addLog(`You raided <span class="gain">${locationName}</span> and succeeded. <span class="gold-gain">+${data.goldGain} gold</span> <span class="gain">+${data.xpGain} XP</span>`);
-      showModal('⚔', 'Raid Successful', `You stormed ${locationName} and emerged victorious.`, [
+      const raidStats = [
         { label: 'GOLD GAINED', value: `+${data.goldGain} g`, cls: 'pos' },
         { label: 'XP GAINED',   value: `+${data.xpGain}`,    cls: 'pos' },
-      ]);
+      ];
+      let raidText = `You stormed ${locationName} and emerged victorious.`;
+      if(data.talePrice > 0){
+        const tale = `Word spreads. The crowd pays the tale-price: +${data.talePrice} gold.`;
+        addLog(`<span class="gold-gain">${tale}</span>`);
+        raidText += ` ${tale}`;
+        raidStats.push({ label: 'TALE-PRICE', value: `+${data.talePrice} g`, cls: 'pos' });
+      }
+      showModal('⚔', 'Raid Successful', raidText, raidStats);
     } else if(data.jailMins > 0){
       addLog(`You raided <span class="loss">${locationName}</span> and were captured. <span class="loss">Jailed for ${data.jailMins} minutes.</span>`);
       showModal('⛓', 'Captured!', `The Concord’s guards caught you raiding ${locationName}. The Stewards’ Gaol awaits.`, [

@@ -5,7 +5,7 @@
 //   recordLoginEvent(prisma, req, userId, type)
 //   persistError(prisma, args)       — store a logError() call in ErrorLog
 //   isAdminEmail(email)              — ADMIN_EMAILS env bootstrap
-//   startBackgroundJobs(deps)        — hourly gold snapshots + log pruning
+//   startBackgroundJobs(deps)        — hourly gold snapshots + log/analytics pruning
 //   registerAdminRoutes(app, deps)   — /admin page + /api/admin/* endpoints
 //
 // Every /api/admin route goes through requireAdmin, and every change an admin
@@ -13,6 +13,7 @@
 
 const path = require('path');
 const { z } = require('zod');
+const analytics = require('./analytics');
 
 const ONLINE_WINDOW_MS     = 5 * 60 * 1000;       // "online now" = seen in last 5 min
 const LAST_SEEN_THROTTLE_MS = 60 * 1000;          // write lastSeenAt at most once a minute per player
@@ -102,9 +103,14 @@ function installPresence(app, { prisma }) {
     const now  = Date.now();
     const last = lastSeenWrites.get(user.id) || 0;
     if (now - last > LAST_SEEN_THROTTLE_MS) {
+      // Previous presence write: from memory, or (after a restart) the stored lastSeenAt.
+      const prev = last || (user.lastSeenAt ? new Date(user.lastSeenAt).getTime() : 0);
       lastSeenWrites.set(user.id, now);
       prisma.user.update({ where: { id: user.id }, data: { lastSeenAt: new Date(now) } })
         .catch(err => console.error('lastSeenAt update error:', err.message));
+      // Playtime: add the time since the previous write unless it was a break.
+      const q = analytics.recordPlaytime(prisma, user.id, prev, now);
+      if (q) q.catch(err => console.error('playtime update error:', err.message));
     }
     next();
   });
@@ -127,7 +133,11 @@ async function takeGoldSnapshot(prisma) {
 }
 
 function startBackgroundJobs({ prisma, logError }) {
-  const run = () => takeGoldSnapshot(prisma).catch(err => logError('Gold snapshot error:', err));
+  const run = () => {
+    takeGoldSnapshot(prisma).catch(err => logError('Gold snapshot error:', err));
+    // GoldLedger / PlayDay retention (LevelUp is kept forever).
+    analytics.pruneAnalytics(prisma).catch(err => logError('Analytics prune error:', err));
+  };
   setTimeout(run, 15 * 1000).unref();
   setInterval(run, SNAPSHOT_INTERVAL_MS).unref();
 }
@@ -245,6 +255,9 @@ function registerAdminRoutes(app, { prisma, logError, validate, CLASSES }) {
   });
 
   app.use('/api/admin', requireAdmin);
+
+  // ── Analytics (leveling, gold ledger, playtime, retention) ──
+  analytics.registerAnalyticsRoutes(app, { prisma, requireAdmin, h, fail, audit });
 
   // ── Overview ──
   app.get('/api/admin/overview', h(async (req, res) => {
@@ -400,7 +413,16 @@ function registerAdminRoutes(app, { prisma, logError, validate, CLASSES }) {
     if (!player.stats) throw fail(400, 'Player has no character stats yet');
     const before = {};
     for (const k of Object.keys(req.body)) before[k] = player.stats[k];
-    const stats = await prisma.stats.update({ where: { userId: id }, data: req.body });
+    const stats = await prisma.$transaction(async tx => {
+      // Lock the row and read gold inside the transaction, so the ledger entry
+      // is exactly the change this edit makes even if the player is mid-action.
+      const rows = 'gold' in req.body
+        ? await tx.$queryRaw`SELECT "gold" FROM "Stats" WHERE "userId" = ${id} FOR UPDATE`
+        : [];
+      const updated = await tx.stats.update({ where: { userId: id }, data: req.body });
+      if (rows[0]) await analytics.recordGold(tx, id, updated.gold - rows[0].gold, 'admin_edit', `admin:${req.user.id}`);
+      return updated;
+    });
     await audit(req, 'edit_stats', id, { player: playerName(player), before, after: req.body });
     res.json({ ok: true, stats });
   }));

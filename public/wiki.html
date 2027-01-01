@@ -296,6 +296,16 @@
   }
 
   function renderMechanics(){
+    // D-031: which stat each damage skill adds, built from /api/wiki data.
+    function skillScalingText(sc) {
+      const names = {};
+      (wikiData.skills || []).forEach(c => (c.skills || []).forEach(s => { names[s.key] = s.name; }));
+      const byStat = {};
+      ((sc && sc.skills) || []).forEach(({ key, stat }) => { (byStat[stat] = byStat[stat] || []).push(names[key] || key); });
+      const parts = Object.entries(byStat).map(([stat, list]) => `your ${stat.charAt(0).toUpperCase() + stat.slice(1)} (${list.map(esc).join(', ')})`);
+      if (!parts.length) return 'your stat for that skill';
+      return parts.length === 1 ? parts[0] : parts.slice(0, -1).join(', ') + ' or ' + parts[parts.length - 1];
+    }
     const m = wikiData.mechanics;
     document.getElementById('pane-mechanics').innerHTML = `
       <div class="section-title">Core Mechanics</div>
@@ -319,9 +329,13 @@
         <div class="mechanic-title">Class Perks</div>
         <div class="mechanic-desc">Magicians pay ${m.classPerks.energyDiscountPct.MAGICIAN}% less energy (rounded down) for training, raids, attacks on other lords and starting a hunt. With Mana Surge, a Magician has a ${m.classPerks.manaSurgeChancePct}% chance that such an action costs no energy at all; the full cost must still be on hand. Combat skills always cost the energy shown on the skill. Every other class pays the normal energy cost. A Bard with Silver Tongue earns ${m.classPerks.silverTongueXpBonusPct}% more XP from training, raids and monster fights (rounded to the nearest point). Necromancers spend ${m.classPerks.necromancerInfirmaryCutPct}% less time in the Infirmary (rounded up). Bard: ${m.classPerks.talePriceChancePct}% chance after winning a raid or monster fight to earn +${m.classPerks.talePriceBonusPct}% gold (the tale-price: ${m.classPerks.talePriceBonusPct}% of the raid or fight gold, rounded down, at least 1; skill gold is not counted; not on attacks against other lords).</div>
       </div>` : ''}
+      ${m.weakFoe ? `<div class="mechanic-block">
+        <div class="mechanic-title">Monster Rewards & Skill Damage</div>
+        <div class="mechanic-desc">Monsters far below your level give less. The gap is your level minus the monster's level. ${m.weakFoe.tiers.slice().sort((a, b) => a.minGap - b.minGap).map(t => `At a gap of ${t.minGap} or more, gold and XP are cut to ${t.rewardPct}%${t.dropPct < 100 ? ` and the chance of each drop is cut to ${t.dropPct}% of normal` : ''}.`).join(' ')} A gap of ${Math.min(...m.weakFoe.tiers.map(t => t.minGap)) - 1} or less gives full rewards. The cut also applies to skill gold (Backstab, Ballad of Greed) and the Bard's tale-price is worked out on the reduced gold. Amounts are rounded down, at least 1 gold and 1 XP for a win. Damage skills deal their base damage plus ${skillScalingText(m.skillScaling)}, minus the monster's defense, at least ${m.skillScaling ? m.skillScaling.minDamage : 1}. Healing from skills is not affected.</div>
+      </div>` : ''}
       <div class="mechanic-block">
         <div class="mechanic-title">Leveling & Stat Points</div>
-        <div class="mechanic-desc">Earning enough XP levels you up, granting 3 stat points to spend on Strength, Defense, Speed, or Dexterity from the Overview page, plus points to unlock skills from your class's skill tree.</div>
+        <div class="mechanic-desc">Earning enough XP levels you up, granting 3 stat points to spend on Strength, Defense, Speed, or Dexterity from the Overview page, plus points to unlock skills from your class's skill tree. The next level needs your level × ${m.xpPerLevel || 100} XP. If you earn enough XP for several levels at once, you gain all of them. The level cap is currently ${m.levelCap}. XP earned at the cap is saved and counts toward the next levels when the cap rises.</div>
       </div>
       <div class="mechanic-block">
         <div class="mechanic-title">Inventory & Vendor</div>

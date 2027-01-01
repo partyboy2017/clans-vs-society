@@ -220,7 +220,7 @@ const SKILL_TREES = {
       cost:     4,
       requires: 'WARRIOR_1',
       type:     'active',
-      desc:     'Slam your shield into the enemy for 15 damage and a brief stun. Costs 15 energy.',
+      desc:     'Slam your shield into the enemy for 25 + Strength damage and a brief stun. Costs 15 energy.',
     },
     {
       key:      'WARRIOR_3',
@@ -249,7 +249,7 @@ const SKILL_TREES = {
       cost:     4,
       requires: 'RANGER_1',
       type:     'active',
-      desc:     'Strike from the shadows for high damage before they see you coming. Costs 18 energy.',
+      desc:     'Strike from the shadows for 25 + Dexterity damage before they see you coming. Costs 18 energy.',
     },
     {
       key:      'RANGER_3',
@@ -334,7 +334,7 @@ const SKILL_TREES = {
       cost:     4,
       requires: 'SHADOWBLADE_1',
       type:     'active',
-      desc:     'A critical strike to the spine. Deals double gold as a damage bonus if it kills. Costs 15 energy.',
+      desc:     'A critical strike to the spine for 20–49 + Strength damage. Deals double gold as a damage bonus if it kills. Costs 15 energy.',
     },
     {
       key:      'SHADOWBLADE_3',
@@ -370,7 +370,7 @@ const SKILL_TREES = {
       cost:     6,
       requires: 'CLERIC_2',
       type:     'passive',
-      desc:     'The gods favour you when you sleep. Resting restores an extra 20 HP.',
+      desc:     '[LORE PENDING R-001] Start every monster fight with a 20 HP shield. Monster damage hits the shield first; it lasts only for that fight and does not regenerate.',
     },
   ],
 
@@ -422,21 +422,66 @@ const RAID_LOCATION_COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes per location
 // energy, applies its effect, then the monster takes its normal turn.
 // Numbers come from the skill descriptions / the old /api/action/skill route.
 //   energy   — energy spent (flat, as stated in the skill's desc)
-//   damage   — flat damage to the monster (ignores monster defense)
-//   damageMin/damageMax — random flat damage range
-//   heal     — HP restored to the player (capped at maxHealth)
+//   damage   — base damage (D-012 C: + the lord's scaling stat − monster defense, min 1)
+//   damageMin/damageMax — random base damage range (same scaling as above)
+//   heal     — HP restored to the player (capped at maxHealth); flat, never scaled
 //   stun     — monster skips its retaliation this turn
 //   killGoldMult — gold reward multiplier if this skill lands the killing blow
 //   winBonusGoldMin/Max — extra gold added if the fight is won
 const COMBAT_SKILLS = {
-  WARRIOR_2:     { energy: 15, damage: 15, stun: true },          // Shield Bash
+  WARRIOR_2:     { energy: 15, damage: 25, stun: true },          // Shield Bash (D-031: 15 → 25)
   RANGER_2:      { energy: 18, damage: 25 },                      // Ambush
   MAGICIAN_2:    { energy: 12, damage: 35 },                      // Fireball
-  NECROMANCER_2: { energy: 20, heal: 25 },                        // Soul Drain
+  NECROMANCER_2: { energy: 20, damage: 25, heal: 25 },            // Soul Drain (D-011 B)
   SHADOWBLADE_2: { energy: 15, damageMin: 20, damageMax: 49, killGoldMult: 2 }, // Backstab
   CLERIC_2:      { energy: 20, heal: 40 },                        // Holy Light
   BARD_2:        { energy: 10, winBonusGoldMin: 25, winBonusGoldMax: 50 },      // Ballad of Greed
 };
+
+// D-012 C: damage skills scale with the lord's main stat for that skill.
+// Damage = base + stat − monster defense, at least SKILL_MIN_DAMAGE.
+// (Normal attacks stay strength + 0–9 − defense, min 1.)
+const SKILL_MIN_DAMAGE = 1;
+const SKILL_SCALING = {
+  WARRIOR_2:     'strength',      // Shield Bash
+  RANGER_2:      'dexterity',     // Ambush (D-031: was strength)
+  MAGICIAN_2:    'intelligence',  // Fireball
+  NECROMANCER_2: 'intelligence',  // Soul Drain (damage only; heal stays flat)
+  SHADOWBLADE_2: 'strength',      // Backstab (D-031: was dexterity; base stays a 20–49 roll)
+};
+for (const [k, stat] of Object.entries(SKILL_SCALING)) COMBAT_SKILLS[k].scaleStat = stat;
+
+// Damage a combat skill deals this turn (0 for skills with no damage).
+function combatSkillDamage(fx, stats, monsterDefense) {
+  let base = 0;
+  if (fx.damage)    base = fx.damage;
+  if (fx.damageMax) base = fx.damageMin + Math.floor(Math.random() * (fx.damageMax - fx.damageMin + 1));
+  if (base <= 0) return 0;
+  const stat = fx.scaleStat ? (Number(stats[fx.scaleStat]) || 0) : 0;
+  return Math.max(SKILL_MIN_DAMAGE, base + stat - (Number(monsterDefense) || 0));
+}
+
+// Weak foes give less (anti-farming). gap = lord level − monster level.
+// Tiers are checked top-down; the first whose minGap is met applies.
+// rewardPct cuts the fight's gold and XP (skill gold too), dropPct scales
+// every loot drop chance. Rounded down, at least 1 gold and 1 XP on a win.
+const WEAK_FOE_TIERS = [
+  { minGap: 11, rewardPct: 10, dropPct: 50 },   // dropPct: D-032 default
+  { minGap: 6,  rewardPct: 50, dropPct: 100 },
+];
+const FULL_REWARD = { rewardPct: 100, dropPct: 100 };
+function weakFoeRule(lordLevel, monsterLevel) {
+  const gap = (Number(lordLevel) || 0) - (Number(monsterLevel) || 0);
+  const tier = WEAK_FOE_TIERS.find(t => gap >= t.minGap) || FULL_REWARD;
+  return { gap, rewardPct: tier.rewardPct, dropPct: tier.dropPct };
+}
+function weakFoeLine(pct) {
+  return `Weak foe — rewards reduced to ${pct}%.`;
+}
+function scaleReward(amount, pct) {
+  if (pct >= 100) return amount;
+  return Math.max(1, Math.floor(amount * pct / 100));
+}
 
 // ─── Helper: find a skill definition by its key across all trees ──────────────
 function getSkillByKey(key) {
@@ -1121,6 +1166,8 @@ app.get('/api/me', async (req, res) => {
     createdAt:       req.user.createdAt,
     isAdmin:         !!req.user.isAdmin,
     stats,
+    levelCap:        LEVEL_CAP,
+    atLevelCap:      !!stats && stats.level >= LEVEL_CAP,
     restCooldownMs,
     restCooldownTotalMs: REST_COOLDOWN_MS,
     restGoldCost:    req.user.characterClass === 'CLERIC' ? 15 : 30,
@@ -1345,11 +1392,7 @@ app.post('/api/action/rest', blockIfDetained, async (req, res) => {
       return res.status(400).json({ error: 'You are on the road. Finish or turn back from your journey first.' });
     }
 
-    // Blessing (CLERIC_3): rest restores an extra 20 HP (still capped at maxHealth)
-    let restoredHealth = stats.maxHealth;
-    if (characterClass === 'CLERIC' && await hasSkill(req.user.id, 'CLERIC_3')) {
-      restoredHealth = Math.min(stats.maxHealth + 20, stats.maxHealth);
-    }
+    const restoredHealth = stats.maxHealth;
 
     // Gold balance, cooldown and "not travelling" are all enforced atomically in
     // the WHERE so two concurrent requests can't both rest.
@@ -1505,48 +1548,72 @@ function logActivity(userId, category, message) {
     .catch(err => logError('logActivity error:', err));
 }
 
+// D-034: the level cap. This is the ONLY place to change when the cap rises
+// (planned: 200). XP earned at the cap is kept in Stats.xp ("banked"); once the
+// cap is raised, the next checkLevelUp spends the banked XP level by level.
+const LEVEL_CAP = 50;
+
+// XP needed to go from `level` to `level + 1`.
+const xpToNextLevel = level => level * 100;
+
+// Applies every level the player has earned (B17: no longer one per call),
+// stopping at LEVEL_CAP. Each level is its own guarded update + LevelUp row in
+// one transaction, so each level gets its full rewards and analytics row.
+// The WHERE clause pins the current level: if two requests race, only one
+// update per level wins; the loser stops and the winner carries on.
 async function checkLevelUp(userId) {
-  const user  = await prisma.user.findUnique({ where: { id: userId } });
-  const stats = await prisma.stats.findUnique({ where: { userId } });
-  const xpNeeded = stats.level * 100;
-
-  if (stats.xp < xpNeeded) return { leveledUp: false };
-
-  const cls      = user.characterClass ? CLASSES[user.characterClass] : {};
+  const user     = await prisma.user.findUnique({ where: { id: userId } });
+  const cls      = user && user.characterClass ? CLASSES[user.characterClass] : {};
   const perLevel = cls.perLevel || {};
-  const newLevel     = stats.level + 1;
-  const newXp        = stats.xp - xpNeeded;
-  const newMaxHealth = stats.maxHealth + 20 + (perLevel.maxHealth || 0);
-  const newMaxEnergy = stats.maxEnergy + 10;
 
-  // Guard with the current level in the WHERE clause so that if two concurrent
-  // requests both see enough XP, only one UPDATE wins (the other matches 0 rows).
-  const result = await prisma.$transaction(async (tx) => {
-    const r = await tx.stats.updateMany({
-      where: { userId, level: stats.level, xp: { gte: xpNeeded } },
-      data: {
-        level:        newLevel,
-        xp:           newXp,
-        maxHealth:    newMaxHealth,
-        health:       newMaxHealth,
-        maxEnergy:    newMaxEnergy,
-        energy:       newMaxEnergy,
-        statPoints:   { increment: 3 },
-        strength:     { increment: perLevel.strength     || 0 },
-        defense:      { increment: perLevel.defense      || 0 },
-        speed:        { increment: perLevel.speed        || 0 },
-        dexterity:    { increment: perLevel.dexterity    || 0 },
-        intelligence: { increment: perLevel.intelligence || 0 },
-      },
+  let levelsGained = 0, newLevel = null, statPoints = null;
+  // Bounded: a player can never gain more than LEVEL_CAP levels in one call.
+  for (let i = 0; i < LEVEL_CAP; i++) {
+    const stats = await prisma.stats.findUnique({ where: { userId } });
+    if (!stats || stats.level >= LEVEL_CAP) break;
+    const xpNeeded = xpToNextLevel(stats.level);
+    if (stats.xp < xpNeeded) break;
+
+    const nextLevel    = stats.level + 1;
+    const newMaxHealth = stats.maxHealth + 20 + (perLevel.maxHealth || 0);
+    const newMaxEnergy = stats.maxEnergy + 10;
+
+    const r = await prisma.$transaction(async (tx) => {
+      const u = await tx.stats.updateMany({
+        where: { userId, level: stats.level, xp: { gte: xpNeeded } },
+        data: {
+          level:        nextLevel,
+          xp:           { decrement: xpNeeded },
+          maxHealth:    newMaxHealth,
+          health:       newMaxHealth,
+          maxEnergy:    newMaxEnergy,
+          energy:       newMaxEnergy,
+          statPoints:   { increment: 3 },
+          strength:     { increment: perLevel.strength     || 0 },
+          defense:      { increment: perLevel.defense      || 0 },
+          speed:        { increment: perLevel.speed        || 0 },
+          dexterity:    { increment: perLevel.dexterity    || 0 },
+          intelligence: { increment: perLevel.intelligence || 0 },
+        },
+      });
+      // Level history for the admin analytics (same transaction as the level-up).
+      if (u.count > 0) await recordLevelUp(tx, userId, nextLevel, user.createdAt);
+      return u;
     });
-    // Level history for the admin analytics (same transaction as the level-up).
-    if (r.count > 0) await recordLevelUp(tx, userId, newLevel, user.createdAt);
-    return r;
-  });
 
-  if (result.count === 0) return { leveledUp: false }; // another concurrent request won the race
-  logActivity(userId, 'level', `Reached Level ${newLevel}! +3 stat points awarded.`);
-  return { leveledUp: true, newLevel, statPoints: stats.statPoints + 3 };
+    if (r.count === 0) break; // another concurrent request took this level
+    levelsGained++;
+    newLevel   = nextLevel;
+    statPoints = stats.statPoints + 3;
+    logActivity(userId, 'level', `Reached Level ${nextLevel}! +3 stat points awarded.`);
+  }
+
+  if (levelsGained === 0) return { leveledUp: false };
+  return {
+    leveledUp: true, newLevel, levelsGained, statPoints,
+    statPointsGained: levelsGained * 3,
+    atLevelCap: newLevel >= LEVEL_CAP,
+  };
 }
 
 // ─── API: spend stat points ───────────────────────────────────────────────────
@@ -3204,10 +3271,15 @@ const COMBAT_DEFEAT_HEALTH = 10;
 // monsters spawn at most this many levels above the player (still within the
 // zone's own range), so a new lord isn't thrown at a level-10 wolf.
 const MONSTER_LEVEL_LEAD = 3;
+// D-033: monsters never spawn more than this many levels below the lord
+// (still within the zone's own range), so a lord's own zone doesn't fill up
+// with weak foes whose rewards are cut.
+const MONSTER_LEVEL_TRAIL = 5;
 
 function monsterLevelRange(zone, playerLevel) {
   const max = Math.min(zone.levelMax, Math.max(zone.levelMin, playerLevel + MONSTER_LEVEL_LEAD));
-  return { min: zone.levelMin, max };
+  const min = Math.min(max, Math.max(zone.levelMin, playerLevel - MONSTER_LEVEL_TRAIL));
+  return { min, max };
 }
 
 function scaleMonster(template, level) {
@@ -3570,6 +3642,8 @@ app.get('/api/wiki', async (req, res) => {
     const items = await prisma.item.findMany({ orderBy: [{ type: 'asc' }, { basePrice: 'asc' }] });
 
     const mechanics = {
+      levelCap:     LEVEL_CAP,
+      xpPerLevel:   xpToNextLevel(1), // XP for the next level = level x this
       energyRegen:  { amount: ENERGY_REGEN_AMOUNT, intervalMinutes: ENERGY_REGEN_INTERVAL_MS / 60000 },
       trainingCooldownMinutes: TRAINING_COOLDOWN_MS / 60000,
       restCooldownMinutes: REST_COOLDOWN_MS / 60000,
@@ -3590,6 +3664,14 @@ app.get('/api/wiki', async (req, res) => {
         necromancerInfirmaryCutPct: NECROMANCER_INFIRMARY_CUT_PCT,
         talePriceChancePct:       TALE_PRICE_CHANCE_PCT,
         talePriceBonusPct:        TALE_PRICE_BONUS_PCT,
+      },
+      weakFoe: {
+        tiers: WEAK_FOE_TIERS.map(t => ({ minGap: t.minGap, rewardPct: t.rewardPct, dropPct: t.dropPct })),
+      },
+      skillScaling: {
+        minDamage: SKILL_MIN_DAMAGE,
+        // D-031: per-skill scaling stat so the wiki never hard-codes it.
+        skills: Object.entries(SKILL_SCALING).map(([key, stat]) => ({ key, stat })),
       },
     };
 
@@ -3626,6 +3708,16 @@ async function combatSkillsFor(user) {
     .map(sk => ({ key: sk.key, name: sk.name, energyCost: COMBAT_SKILLS[sk.key].energy }));
 }
 
+// Blessing (CLERIC_3, passive, D-013 option 3): every monster fight starts with
+// a shield that soaks monster damage before HP. Lives on the CombatSession, so
+// it ends with the fight (win, loss, flee), never regenerates, and never
+// touches PvP or raids. It is not healing: Holy Light does not restore it.
+const BLESSING_SHIELD_HP = 20;
+async function blessingShieldFor(user) {
+  if (user.characterClass !== 'CLERIC') return 0;
+  return (await hasSkill(user.id, 'CLERIC_3')) ? BLESSING_SHIELD_HP : 0;
+}
+
 app.get('/api/monsters/session', async (req, res) => {
   if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
   try {
@@ -3651,6 +3743,7 @@ app.post('/api/monsters/start', validate(schemas.monstersStart), async (req, res
 
   // Class perks: energy discount / Mana Surge on starting a hunt.
   const energy = await actionEnergy(zone.energyCost, req.user);
+  const shieldHp = await blessingShieldFor(req.user);
 
   try {
     const session = await prisma.$transaction(async (tx) => {
@@ -3687,6 +3780,7 @@ app.post('/api/monsters/start', validate(schemas.monstersStart), async (req, res
           monsterHealth:    monster.maxHealth,
           monsterAttack:    monster.attack,
           monsterDefense:   monster.defense,
+          shieldHp,
         },
       });
     });
@@ -3759,6 +3853,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       let monsterStunned = false;
       let skillKilled    = false;
       let energySpent    = 0;
+      let shieldHp       = Math.max(0, Math.min(BLESSING_SHIELD_HP, Number(session.shieldHp) || 0));
 
       // Player's turn
       if (action === 'attack') {
@@ -3778,9 +3873,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
         usedSkills  = [...usedSkills, skillKey];
 
         const entry = { actor: 'player', action: 'skill', skillKey, skillName: skill.name, energyCost: skillFx.energy, amount: 0, heal: 0 };
-        let dmg = 0;
-        if (skillFx.damage)    dmg = skillFx.damage;
-        if (skillFx.damageMax) dmg = skillFx.damageMin + Math.floor(Math.random() * (skillFx.damageMax - skillFx.damageMin + 1));
+        const dmg = combatSkillDamage(skillFx, stats, session.monsterDefense);
         if (dmg > 0) {
           monsterHealth = Math.max(0, monsterHealth - dmg);
           entry.amount  = dmg;
@@ -3799,13 +3892,16 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
 
       // Check for victory before the monster retaliates
       if (monsterHealth <= 0) {
-        let goldReward = 10 + session.monsterLevel * 4 + Math.floor(Math.random() * 10);
+        // Weak foes give less (gap = lord level − monster level).
+        const weak = weakFoeRule(stats.level, session.monsterLevel);
+        let goldReward = scaleReward(10 + session.monsterLevel * 4 + Math.floor(Math.random() * 10), weak.rewardPct);
         const baseGold = goldReward;
-        // Tale-price is worked out on the base fight gold, before skill gold.
+        // Tale-price is worked out on the (reduced) base fight gold, before skill gold.
         const talePrice = rollTalePrice(req.user.characterClass, goldReward);
-        const xpReward = applyXpBonus(8 + session.monsterLevel * 3, xpPct);
+        const xpReward = applyXpBonus(scaleReward(8 + session.monsterLevel * 3, weak.rewardPct), xpPct);
 
-        // Skill gold effects (only ever on a won fight).
+        // Skill gold effects (only ever on a won fight). Backstab doubles the
+        // already-reduced base; Ballad's flat bonus gets the same cut.
         const skillBonuses = [];
         if (skillKilled && skillFx.killGoldMult) {
           const extra = goldReward * (skillFx.killGoldMult - 1);
@@ -3815,7 +3911,8 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
         for (const k of usedSkills) {
           const fx = COMBAT_SKILLS[k];
           if (fx && fx.winBonusGoldMax) {
-            const extra = fx.winBonusGoldMin + Math.floor(Math.random() * (fx.winBonusGoldMax - fx.winBonusGoldMin + 1));
+            const rolled = fx.winBonusGoldMin + Math.floor(Math.random() * (fx.winBonusGoldMax - fx.winBonusGoldMin + 1));
+            const extra = scaleReward(rolled, weak.rewardPct);
             goldReward += extra;
             skillBonuses.push({ skillKey: k, skillName: getSkillByKey(k)?.name || k, gold: extra });
           }
@@ -3834,7 +3931,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
         const table = LOOT_TABLES[session.monsterName];
         if (table) {
           for (const entry of table) {
-            if (Math.random() < entry.chance) {
+            if (Math.random() < entry.chance * weak.dropPct / 100) {
               const item = await tx.item.findFirst({ where: { name: entry.itemName } });
               if (!item) continue; // item not seeded yet — skip rather than crash
               const existing = await tx.inventory.findFirst({ where: { userId: req.user.id, itemId: item.id } });
@@ -3850,7 +3947,8 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
 
         await tx.combatSession.delete({ where: { userId: req.user.id } });
 
-        return { won: true, log, goldReward, talePrice, xpReward, drops, skillBonuses, energySpent, monsterName: session.monsterName };
+        return { won: true, log, goldReward, talePrice, xpReward, drops, skillBonuses, energySpent, monsterName: session.monsterName,
+                 rewardPct: weak.rewardPct, dropPct: weak.dropPct };
       }
 
       // Monster's turn (skipped if stunned by Shield Bash)
@@ -3859,8 +3957,13 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       } else {
         let monsterDmg = Math.max(1, session.monsterAttack + Math.floor(Math.random() * 6) - stats.defense);
         if (action === 'defend') monsterDmg = Math.ceil(monsterDmg / 2);
-        playerHealth = Math.max(0, playerHealth - monsterDmg);
-        log.push({ actor: 'monster', action: 'attack', amount: monsterDmg });
+        // Blessing shield soaks damage first.
+        const absorbed = Math.min(shieldHp, monsterDmg);
+        shieldHp -= absorbed;
+        playerHealth = Math.max(0, playerHealth - (monsterDmg - absorbed));
+        const entry = { actor: 'monster', action: 'attack', amount: monsterDmg };
+        if (absorbed > 0) { entry.absorbed = absorbed; entry.shieldLeft = shieldHp; }
+        log.push(entry);
       }
 
       // Defeat check
@@ -3883,10 +3986,10 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       await tx.stats.update({ where: { userId: req.user.id }, data: { health: playerHealth } });
       const updatedSession = await tx.combatSession.update({
         where: { userId: req.user.id },
-        data: { monsterHealth, usedSkills, turnCount: { increment: 1 } },
+        data: { monsterHealth, usedSkills, shieldHp, turnCount: { increment: 1 } },
       });
 
-      return { ongoing: true, log, session: updatedSession, playerHealth, energySpent };
+      return { ongoing: true, log, session: updatedSession, playerHealth, shieldHp, energySpent };
     });
 
     if (result.won) {
@@ -3895,6 +3998,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       if (result.skillBonuses && result.skillBonuses.length) {
         msg += ` (Skill bonus: ${result.skillBonuses.map(b => `${b.skillName} +${b.gold} gold`).join(', ')}.)`;
       }
+      if (result.rewardPct < 100) msg += ` ${weakFoeLine(result.rewardPct)}`;
       if (result.talePrice) msg += ` ${talePriceLine(result.talePrice)}`;
       if (result.drops && result.drops.length) {
         msg += ` Found: ${result.drops.map(d => `${d.qty}x ${d.name}`).join(', ')}.`;

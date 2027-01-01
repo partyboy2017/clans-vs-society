@@ -269,7 +269,7 @@
     showToast(`Used ${itemName}`);
 
     if(data.leveledUp){
-      addLog(`⚔ Level ${data.newLevel} achieved! 3 stat points awarded.`);
+      addLog(`⚔ ${levelUpText(data)}`);
     }
 
     await Promise.all([loadInventory(), loadPlayer()]);
@@ -294,7 +294,7 @@
     const data = await res.json();
     document.getElementById('player-name').textContent = data.username;
     myGold = data.stats.gold;
-    updateResourceBars(data.stats);
+    updateResourceBars(data.stats, data.levelCap);
   }
 
   async function init(){

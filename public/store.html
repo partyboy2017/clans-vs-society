@@ -48,6 +48,8 @@
   .store-purse a{font-family:'JetBrains Mono',monospace;font-size:0.66rem;letter-spacing:0.1em;text-transform:uppercase;color:var(--bone);border:1px solid var(--line);padding:0.5rem 0.9rem;text-decoration:none;}
   .store-purse a:hover{border-color:var(--brass-dim);}
   .item-owned{font-family:'JetBrains Mono',monospace;font-size:0.6rem;letter-spacing:0.06em;color:var(--ash);margin-bottom:0.5rem;}
+  .item-left{font-family:'JetBrains Mono',monospace;font-size:0.58rem;letter-spacing:0.06em;color:var(--brass-dim);margin:-0.35rem 0 0.5rem;}
+  .item-left.out{color:var(--rust-bright);}
   /* Quantity picker — same brass-and-parchment look as the rest of the store */
   .qty-row{display:flex;align-items:center;justify-content:space-between;gap:0.6rem;margin:0.2rem 0 0.7rem;}
   .qty-stepper{display:inline-flex;align-items:stretch;border:1px solid var(--line);background:var(--bg);}
@@ -136,8 +138,24 @@
   const MAX_PER_PURCHASE = 99;        // the server's limit for one purchase
   const chosen = new Map();             // itemId -> quantity picked on this visit
 
-  // Most of this item the player can afford in one purchase (0 if not even one).
-  const maxAffordable = item => Math.min(MAX_PER_PURCHASE, Math.floor(myGold / item.basePrice));
+  // How many more of this item the store will sell the lord today (rolling 24h).
+  const leftToday = item => Number.isFinite(item.remaining) ? item.remaining : MAX_PER_PURCHASE;
+  const soldOut = item => leftToday(item) <= 0;
+  // "5h 12m" until the next unit frees up.
+  function waitText(ms){
+    const mins = Math.max(1, Math.ceil((ms || 0) / 60000));
+    const h = Math.floor(mins / 60), m = mins % 60;
+    return h ? (m ? `${h}h ${m}m` : `${h}h`) : `${m}m`;
+  }
+  function limitText(item){
+    if (!Number.isFinite(item.remaining)) return '';
+    return soldOut(item) ? `NONE LEFT TODAY · MORE IN ${waitText(item.resetsInMs).toUpperCase()}` : `${item.remaining} LEFT TODAY`;
+  }
+  const buyLabel = (item, qty, affordable) => affordable ? (qty > 1 ? `Buy ${qty}` : 'Buy') : (soldOut(item) ? 'Sold out today' : 'Too costly');
+
+  // Most of this item the player can buy in one purchase (0 if not even one):
+  // the purse, the daily limit and the per-purchase cap, whichever is lowest.
+  const maxAffordable = item => Math.max(0, Math.min(MAX_PER_PURCHASE, leftToday(item), Math.floor(myGold / item.basePrice)));
   const qtyFor = item => Math.max(1, Math.min(chosen.get(item.id) || 1, Math.max(1, maxAffordable(item))));
 
   function card(item){
@@ -152,6 +170,7 @@
         ${itemIconHtml(item.icon)}
         <div class="item-name">${esc(item.name)}</div>
         <div class="item-owned">${have ? `YOU CARRY ${have}` : '&nbsp;'}</div>
+        <div class="item-left${soldOut(item) ? ' out' : ''}">${limitText(item) || '&nbsp;'}</div>
         <div class="item-desc">${esc(item.description)}</div>
         <div class="qty-row">
           <div class="qty-stepper" role="group" aria-label="Quantity of ${esc(item.name)}">
@@ -159,12 +178,12 @@
             <input class="qty-input" type="number" inputmode="numeric" min="1" max="${Math.max(1, max)}" value="${qty}" ${affordable ? '' : 'disabled'} aria-label="Quantity">
             <button class="qty-btn" data-step="1" ${!affordable || qty >= max ? 'disabled' : ''} aria-label="One more">+</button>
           </div>
-          <button class="qty-max" ${!affordable || qty >= max ? 'disabled' : ''} title="As many as your purse allows (up to ${MAX_PER_PURCHASE})">Max</button>
+          <button class="qty-max" ${!affordable || qty >= max ? 'disabled' : ''} title="As many as your purse and today's limit allow (up to ${MAX_PER_PURCHASE})">Max</button>
         </div>
         <div class="item-footer">
-          <span class="item-total${affordable ? '' : ' short'}">${total.toLocaleString()} g<span class="item-unit">${qty > 1 ? `${item.basePrice} g each` : 'each'}</span></span>
+          <span class="item-total${affordable || soldOut(item) ? '' : ' short'}">${total.toLocaleString()} g<span class="item-unit">${qty > 1 ? `${item.basePrice} g each` : 'each'}</span></span>
           <button class="item-btn buy" ${affordable ? '' : 'disabled'} data-item-id="${item.id}" data-item-name="${esc(item.name)}">
-            ${affordable ? (qty > 1 ? `Buy ${qty}` : 'Buy') : 'Too costly'}
+            ${buyLabel(item, qty, affordable)}
           </button>
         </div>
       </div>`;
@@ -185,7 +204,7 @@
     const total = el.querySelector('.item-total');
     total.firstChild.textContent = `${(qty * item.basePrice).toLocaleString()} g`;
     total.querySelector('.item-unit').textContent = qty > 1 ? `${item.basePrice} g each` : 'each';
-    el.querySelector('.item-btn.buy').textContent = affordable ? (qty > 1 ? `Buy ${qty}` : 'Buy') : 'Too costly';
+    el.querySelector('.item-btn.buy').textContent = buyLabel(item, qty, affordable);
   }
 
   function setQty(el, item, n){
@@ -246,19 +265,24 @@
   async function buyItem(item, qty){
     if (buying) return;
     qty = Math.max(1, Math.min(MAX_PER_PURCHASE, qty || 1));
+    if (qty > leftToday(item)) { showToast(soldOut(item) ? `None left today. More in ${waitText(item.resetsInMs)}.` : `Only ${leftToday(item)} left today.`); return; }
     if (qty * item.basePrice > myGold) { showToast('Not enough gold for that many.'); return; }
     buying = true;
     let data;
     try {
       data = await apiPost('/api/shop/buy', { itemId: item.id, quantity: qty });
-    } catch(e){ showToast(e.message); buying = false; return; }
+    } catch(e){
+      showToast(e.message);
+      await loadStore().catch(() => {});   // the daily count may have moved (another tab)
+      buying = false; return;
+    }
     const what = qty > 1 ? `${qty}× ${esc(item.name)}` : esc(item.name);
     addLog(`You bought <span class="gain">${what}</span>. <span class="loss">-${data.cost} gold</span>`);
     showToast(`Bought ${qty > 1 ? `${qty}× ` : ''}${item.name}`);
     chosen.delete(item.id);              // back to 1 for the next purchase
     await loadPlayer();
     await loadOwned();
-    renderStore(storeItems);
+    await loadStore();                   // fresh "left today" counts
     buying = false;
   }
 

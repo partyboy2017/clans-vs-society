@@ -5,7 +5,7 @@
 //   recordLoginEvent(prisma, req, userId, type)
 //   persistError(prisma, args)       — store a logError() call in ErrorLog
 //   isAdminEmail(email)              — ADMIN_EMAILS env bootstrap
-//   startBackgroundJobs(deps)        — hourly gold snapshots + log/analytics pruning
+//   startBackgroundJobs(deps)        — hourly gold snapshots + log/analytics/store-purchase pruning
 //   registerAdminRoutes(app, deps)   — /admin page + /api/admin/* endpoints
 //
 // Every /api/admin route goes through requireAdmin, and every change an admin
@@ -14,6 +14,7 @@
 const path = require('path');
 const { z } = require('zod');
 const analytics = require('./analytics');
+const { pruneStorePurchases } = require('./store-limits');
 
 const ONLINE_WINDOW_MS     = 5 * 60 * 1000;       // "online now" = seen in last 5 min
 const LAST_SEEN_THROTTLE_MS = 60 * 1000;          // write lastSeenAt at most once a minute per player
@@ -137,6 +138,8 @@ function startBackgroundJobs({ prisma, logError }) {
     takeGoldSnapshot(prisma).catch(err => logError('Gold snapshot error:', err));
     // GoldLedger / PlayDay retention (LevelUp is kept forever).
     analytics.pruneAnalytics(prisma).catch(err => logError('Analytics prune error:', err));
+    // Store purchases are only needed for the rolling 24-hour limit.
+    pruneStorePurchases(prisma).catch(err => logError('Store purchase prune error:', err));
   };
   setTimeout(run, 15 * 1000).unref();
   setInterval(run, SNAPSHOT_INTERVAL_MS).unref();

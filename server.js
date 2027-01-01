@@ -8,6 +8,7 @@ const GoogleStrategy = require('passport-google-oauth20').Strategy;
 const { PrismaClient } = require('@prisma/client');
 const admin = require('./admin');
 const { recordGold, recordLevelUp } = require('./analytics');
+const { STORE_LIMIT_PER_ITEM, storeAllowances, reserveStorePurchase, storeLimitMessage } = require('./store-limits');
 
 const app = express();
 const prisma = new PrismaClient();
@@ -2159,7 +2160,9 @@ app.get('/api/shop/items', async (req, res) => {
     where: { type: { in: STORE_ITEM_TYPES } },
     orderBy: [{ type: 'asc' }, { basePrice: 'asc' }],
   });
-  res.json({ items });
+  // Daily limit per item (D-038): limit, remaining, resetsInMs on each item.
+  const allow = await storeAllowances(prisma, req.user.id, items);
+  res.json({ items: items.map(i => ({ ...i, ...allow[i.id] })) });
 });
 
 app.post('/api/shop/buy', validate(schemas.shopBuy), blockIfDetained, async (req, res) => {
@@ -2177,6 +2180,10 @@ app.post('/api/shop/buy', validate(schemas.shopBuy), blockIfDetained, async (req
 
   try {
     await prisma.$transaction(async (tx) => {
+      // Daily limit per item (D-038). Locks the lord's Stats row first, so
+      // parallel purchases are counted one after another. Over the limit:
+      // the whole purchase is refused.
+      await reserveStorePurchase(tx, req.user.id, item, qty);
       const deducted = await tx.stats.updateMany({
         where: { userId: req.user.id, gold: { gte: cost } },
         data:  { gold: { decrement: cost } },
@@ -2196,6 +2203,12 @@ app.post('/api/shop/buy', validate(schemas.shopBuy), blockIfDetained, async (req
     res.json({ ok: true, itemName: item.name, quantity: qty, cost });
   } catch (e) {
     if (e && e.code === 'NO_GOLD') return res.status(400).json({ error: 'Not enough gold' });
+    if (e && e.code === 'STORE_LIMIT') {
+      return res.status(400).json({
+        error: storeLimitMessage(item, e), storeLimit: true,
+        limit: e.limit, remaining: e.remaining, resetsInMs: e.resetsInMs,
+      });
+    }
     logError('/api/shop/buy error:', e);
     res.status(500).json({ error: 'Something went wrong' });
   }
@@ -3472,10 +3485,13 @@ app.get('/api/cities/:cityId', async (req, res) => {
     await settleTravel(req.user.id);
     const stats = await prisma.stats.findUnique({ where: { userId: req.user.id } });
     const wagonTier = stats?.wagonTier || 0;
-    const shopItems = await prisma.item.findMany({
+    const cityItems = await prisma.item.findMany({
       where: { name: { in: city.shopItemNames } },
       orderBy: { basePrice: 'asc' },
     });
+    // Same daily limit as the General Store, one count per item across all shops.
+    const allow = await storeAllowances(prisma, req.user.id, cityItems);
+    const shopItems = cityItems.map(i => ({ ...i, ...allow[i.id] }));
     const nearbyZones = MONSTER_ZONES
       .filter(z => city.nearbyZoneIds.includes(z.id))
       .map(z => ({ id: z.id, name: z.name, tier: z.tier, desc: z.desc, levelMin: z.levelMin, levelMax: z.levelMax }));
@@ -3643,6 +3659,7 @@ app.get('/api/wiki', async (req, res) => {
 
     const mechanics = {
       levelCap:     LEVEL_CAP,
+      storeLimitPerItem: STORE_LIMIT_PER_ITEM, // D-038: per item, per lord, rolling 24h
       xpPerLevel:   xpToNextLevel(1), // XP for the next level = level x this
       energyRegen:  { amount: ENERGY_REGEN_AMOUNT, intervalMinutes: ENERGY_REGEN_INTERVAL_MS / 60000 },
       trainingCooldownMinutes: TRAINING_COOLDOWN_MS / 60000,

@@ -111,6 +111,8 @@
   .buy-btn{ font-family:'JetBrains Mono',monospace; font-size:0.62rem; letter-spacing:0.1em; text-transform:uppercase; padding:0.4rem 0.9rem; background:var(--rust); color:var(--bone); border:1px solid var(--rust-bright); cursor:pointer; transition:background 0.15s; }
   .buy-btn:hover:not(:disabled){ background:var(--rust-bright); }
   .buy-btn:disabled{ background:var(--bg-panel-2); color:var(--ash); border-color:var(--line); cursor:not-allowed; }
+  .shop-left{ font-family:'JetBrains Mono',monospace; font-size:0.58rem; letter-spacing:0.06em; text-transform:uppercase; color:var(--ash); margin-bottom:0.5rem; }
+  .shop-left.out{ color:var(--rust-bright); }
 
   /* NEARBY LINKS */
   .link-grid{ display:grid; grid-template-columns:repeat(auto-fill,minmax(240px,1fr)); gap:0.9rem; }
@@ -307,7 +309,30 @@
     `;
   }
 
+  // Daily store limit (rolling 24h, shared with the General Store).
+  const shopLeft = new Map();   // itemId -> { remaining, resetsInMs }
+  const leftOf = i => Number.isFinite(i.remaining) ? i.remaining : Infinity;
+  function waitText(ms){
+    const mins = Math.max(1, Math.ceil((ms || 0) / 60000));
+    const h = Math.floor(mins / 60), m = mins % 60;
+    return h ? (m ? `${h}h ${m}m` : `${h}h`) : `${m}m`;
+  }
+  function leftText(i){
+    if (!Number.isFinite(i.remaining)) return '&nbsp;';
+    return i.remaining > 0 ? `${i.remaining} left today` : `None left today · more in ${waitText(i.resetsInMs)}`;
+  }
+  // Updates one card's "left today" line and button after a purchase or refusal.
+  function setLeft(itemId, remaining, resetsInMs){
+    const i = { remaining, resetsInMs };
+    const line = document.querySelector(`#content .shop-left[data-left-for="${itemId}"]`);
+    if (line) { line.innerHTML = leftText(i); line.classList.toggle('out', remaining <= 0); }
+    const btn = document.querySelector(`#content .buy-btn[data-item-id="${itemId}"]`);
+    if (btn) { btn.disabled = remaining <= 0; btn.textContent = remaining <= 0 ? 'Sold out today' : 'Buy'; }
+    shopLeft.set(itemId, i);
+  }
+
   function renderCity(city){
+    city.shopItems.forEach(i => shopLeft.set(i.id, { remaining: i.remaining, resetsInMs: i.resetsInMs }));
     const shopHtml = city.shopItems.length ? `
       <div class="shop-grid">
         ${city.shopItems.map(i => `
@@ -316,9 +341,10 @@
             <div class="item-name">${esc(i.name)}</div>
             ${i.effect ? `<div class="item-effect">${esc(i.effect)}</div>` : ''}
             <div class="item-desc">${esc(i.description)}</div>
+            <div class="shop-left${leftOf(i) <= 0 ? ' out' : ''}" data-left-for="${i.id}">${leftText(i)}</div>
             <div class="shop-footer">
               <div class="shop-price">${i.basePrice.toLocaleString()} g</div>
-              <button class="buy-btn" data-item-id="${i.id}" data-item-name="${esc(i.name)}" data-price="${i.basePrice}">Buy</button>
+              <button class="buy-btn" data-item-id="${i.id}" data-item-name="${esc(i.name)}" data-price="${i.basePrice}" ${leftOf(i) <= 0 ? 'disabled' : ''}>${leftOf(i) <= 0 ? 'Sold out today' : 'Buy'}</button>
             </div>
           </div>`).join('')}
       </div>` : `<div class="empty-state gilt">No goods for sale here right now.</div>`;
@@ -361,6 +387,8 @@
   }
 
   async function buy(itemId, name, price){
+    const left = shopLeft.get(itemId);
+    if (left && Number.isFinite(left.remaining) && left.remaining <= 0) { showToast(`None left today. More in ${waitText(left.resetsInMs)}.`); return; }
     if (myGold < price) { showToast('Not enough gold.'); return; }
     try {
       const res = await fetch('/api/shop/buy', {
@@ -369,7 +397,11 @@
         body: JSON.stringify({ itemId, quantity: 1 }),
       });
       const data = await res.json();
-      if (!res.ok) { showToast(data.error); return; }
+      if (!res.ok) {
+        if (data.storeLimit) setLeft(itemId, data.remaining, data.resetsInMs);
+        showToast(data.error); return;
+      }
+      if (left && Number.isFinite(left.remaining)) setLeft(itemId, left.remaining - 1, left.resetsInMs || 24 * 3600e3);
       showToast(`Purchased: ${name}`);
       myGold -= price;
       await loadMe();

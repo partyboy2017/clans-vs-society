@@ -1,7 +1,10 @@
-node_modules
 # Keep environment variables out of version control
 .env
 
 /generated/prisma
+node_modules/
 
-/generated/prisma
+# Local SQLite files. The game uses Postgres; prisma/dev.db was an old
+# leftover and was removed (it is still in git history if ever needed).
+*.db
+*.db-journal

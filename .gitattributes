@@ -1,0 +1,2 @@
+# Keep migration files byte-identical on every OS (Prisma stores a checksum of each one).
+prisma/migrations/**/*.sql text eol=lf

@@ -54,6 +54,10 @@
   .combat-btn.attack:hover:not(:disabled){background:var(--rust-bright);}
   .combat-btn.flee{color:var(--ash);}
   .combat-btn:disabled{opacity:0.4;cursor:not-allowed;}
+  .combat-skills{display:flex;gap:0.8rem;flex-wrap:wrap;margin-top:0.8rem;}
+  .combat-skills:empty{display:none;}
+  .combat-btn.skill{border-color:var(--brass-dim);color:var(--brass);}
+  .combat-btn.skill .skill-cost{display:block;font-size:0.6rem;color:var(--ash);margin-top:0.25rem;}
 
   /* one-off log color not covered by theme.css's .gain/.loss/.levelup */
   .log-text .gold-gain{ color: var(--brass); }
@@ -140,6 +144,7 @@
           <button class="combat-btn" id="btn-defend" onclick="doTurn('defend')">Defend</button>
           <button class="combat-btn flee" id="btn-flee" onclick="doTurn('flee')">Flee</button>
         </div>
+        <div class="combat-skills" id="combat-skills"></div>
       </div>
     </div>
 
@@ -176,6 +181,7 @@
 
   let myStats = null;
   let currentSession = null;
+  let combatSkills = [];   // [{ key, name, energyCost }] — unlocked active skills
   let isRestricted = false;
   let actionInFlight = false;
 
@@ -218,6 +224,27 @@
     document.getElementById('monster-level').textContent = `LEVEL ${session.monsterLevel}`;
     updateMonsterBar(session.monsterHealth, session.monsterMaxHealth);
     updatePlayerCombatBar(myStats.health, myStats.maxHealth);
+    renderCombatSkills();
+  }
+
+  // One button per unlocked active skill. Each is usable once per fight and
+  // costs energy; disabled once used or when energy is short.
+  function renderCombatSkills(){
+    const box = document.getElementById('combat-skills');
+    if(!box) return;
+    const used = (currentSession && currentSession.usedSkills) || [];
+    const energy = myStats ? myStats.energy : 0;
+    box.innerHTML = combatSkills.map(sk => {
+      const isUsed = used.includes(sk.key);
+      const short  = energy < sk.energyCost;
+      const title  = isUsed ? 'Already used this fight' : short ? 'Not enough energy' : `Costs ${sk.energyCost} energy`;
+      return `<button class="combat-btn skill" data-skill-key="${sk.key}" ${isUsed || short ? 'disabled' : ''} title="${title}">
+        ${sk.name}<span class="skill-cost">${isUsed ? 'USED' : sk.energyCost + ' ENERGY'}</span>
+      </button>`;
+    }).join('');
+    box.querySelectorAll('button[data-skill-key]').forEach(btn => {
+      btn.addEventListener('click', () => doTurn('skill', btn.dataset.skillKey));
+    });
   }
 
   function showZoneSelectView(){
@@ -244,6 +271,11 @@
     document.getElementById('btn-attack').disabled = disabled;
     document.getElementById('btn-defend').disabled = disabled;
     document.getElementById('btn-flee').disabled = disabled;
+    if(disabled){
+      document.querySelectorAll('#combat-skills button').forEach(b => b.disabled = true);
+    } else {
+      renderCombatSkills();
+    }
   }
 
   async function startFight(zoneId, zoneName){
@@ -261,13 +293,18 @@
     }
   }
 
-  async function doTurn(action){
+  async function doTurn(action, skillKey){
     if(actionInFlight || !currentSession) return;
     actionInFlight = true;
     setCombatButtonsDisabled(true);
 
     try {
-      const data = await apiPost('/api/monsters/turn', { action });
+      const body = action === 'skill' ? { action, skillKey } : { action };
+      const data = await apiPost('/api/monsters/turn', body);
+      if(data.energySpent && myStats){
+        myStats.energy = Math.max(0, myStats.energy - data.energySpent);
+        updateResourceBars(myStats);
+      }
 
       if(data.fled){
         addLog(`You fled from the <span class="loss">${currentSession.monsterName}</span>.`);
@@ -282,6 +319,14 @@
           addLog(`You strike the ${currentSession.monsterName} for <span class="gain">${entry.amount} damage</span>.`);
         } else if(entry.actor === 'player' && entry.action === 'defend'){
           addLog(`You brace yourself, ready to defend.`);
+        } else if(entry.actor === 'player' && entry.action === 'skill'){
+          const parts = [];
+          if(entry.amount > 0) parts.push(`hits for <span class="gain">${entry.amount} damage</span>`);
+          if(entry.heal > 0)   parts.push(`heals you for <span class="gain">${entry.heal} HP</span>`);
+          if(entry.stun)       parts.push(`stuns the ${currentSession.monsterName}`);
+          addLog(`${entry.skillName} ${parts.length ? parts.join(', ') : 'is used'}. <span class="loss">−${entry.energyCost} energy</span>`);
+        } else if(entry.actor === 'monster' && entry.action === 'stunned'){
+          addLog(`The ${currentSession.monsterName} is stunned and does not strike.`);
         } else if(entry.actor === 'monster'){
           addLog(`The ${currentSession.monsterName} strikes you for <span class="loss">${entry.amount} damage</span>.`);
         }
@@ -294,6 +339,11 @@
           { label: 'GOLD GAINED', value: `+${data.goldReward} g`, cls: 'pos' },
           { label: 'XP GAINED',   value: `+${data.xpReward}`,    cls: 'pos' },
         ];
+
+        (data.skillBonuses || []).forEach(b => {
+          addLog(`${b.skillName}: <span class="gold-gain">+${b.gold} bonus gold</span> (included above).`);
+          modalStats.push({ label: b.skillName.toUpperCase(), value: `+${b.gold} g`, cls: 'pos' });
+        });
 
         if(data.drops && data.drops.length){
           data.drops.forEach(d => {
@@ -325,6 +375,7 @@
       updateMonsterBar(data.session.monsterHealth, data.session.monsterMaxHealth);
       updatePlayerCombatBar(data.playerHealth, myStats.maxHealth);
       currentSession = data.session;
+      if(myStats) myStats.health = data.playerHealth;
 
     } catch(e){
       showToast(e.message);
@@ -358,6 +409,7 @@
 
     const sessionRes = await fetch('/api/monsters/session');
     const sessionData = await sessionRes.json();
+    combatSkills = sessionData.skills || [];
 
     if(sessionData.session){
       showCombatView(sessionData.session);
@@ -377,7 +429,8 @@
   // Energy regen tick landed (energy-timer.js) — refresh zone buttons.
   document.addEventListener('energy:update', async (e) => {
     if (myStats) myStats.energy = e.detail.energy;
-    if (currentSession || document.getElementById('zone-select').style.display === 'none') return;
+    if (currentSession) { if (!actionInFlight) renderCombatSkills(); return; }
+    if (document.getElementById('zone-select').style.display === 'none') return;
     const zonesData = await fetch('/api/monsters/zones').then(r => r.json()).catch(() => null);
     if (zonesData) renderZones(zonesData.zones);
   });

@@ -162,6 +162,8 @@ model Stats {
   lastRaidCaravanAt  DateTime?
   lastRaidManorAt    DateTime?
   lastRaidTreasuryAt DateTime?
+
+  lastActionAt DateTime? // energy-action throttle (ACTION_THROTTLE_MS)
 }
 
 model UserSkill {

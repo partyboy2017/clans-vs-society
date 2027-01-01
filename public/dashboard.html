@@ -613,6 +613,8 @@
 
 <script>
   let playerStats = null;
+  // Escapes player/admin-supplied text before it goes into innerHTML.
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
   let jailInterval = null;
   let jailRemainingMs = 0;
   let hospitalRemainingMs = 0;
@@ -822,7 +824,7 @@
       list.innerHTML = data.entries.map(e => `
         <div class="log-entry">
           <span class="log-time">${formatLogTime(e.createdAt)}</span>
-          <span class="log-text"><span class="log-category ${e.category}">${e.category}</span>${e.message}</span>
+          <span class="log-text"><span class="log-category ${esc(e.category)}">${esc(e.category)}</span>${esc(e.message)}</span>
         </div>`).join('');
     } catch (e) {
       console.error('loadActivityLog error:', e);

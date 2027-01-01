@@ -157,6 +157,7 @@ model Stats {
   inHospital    Boolean   @default(false)
   hospitalUntil DateTime?
   lastEnergyAt  DateTime?
+  lastRestAt    DateTime? // Rest at the Inn cooldown
 
   lastRaidVillageAt  DateTime?
   lastRaidCaravanAt  DateTime?

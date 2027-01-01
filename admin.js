@@ -145,6 +145,7 @@ const EDITABLE_STATS = [
 const COOLDOWN_FIELDS = [
   'lastStrengthTrain', 'lastDefenseTrain', 'lastSpeedTrain', 'lastDexTrain',
   'lastRaidVillageAt', 'lastRaidCaravanAt', 'lastRaidManorAt', 'lastRaidTreasuryAt',
+  'lastRestAt',
 ];
 
 const adminSchemas = {

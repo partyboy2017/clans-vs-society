@@ -95,6 +95,11 @@
         <div class="resource-label">Your Purse</div>
         <div class="purse-gold" id="purse-gold">— g</div>
       </div>
+      <div>
+        <div class="resource-label">Carrying</div>
+        <div class="purse-gold" id="carry-count">—</div>
+        <div class="purse-note" id="carry-note"></div>
+      </div>
       <div class="purse-note">The store buys nothing back — sell what you carry from your Inventory.</div>
       <a href="/inventory">Open Inventory</a>
     </div>
@@ -122,6 +127,15 @@
 <script>
   /* showToast, addLog, apiPost come from /ui.js. */
   let myGold = 0;
+  let myCarry = null;        // D-048: { carried, capacity, free, over, wagonName }
+  const freeRoom = () => myCarry ? Math.max(0, myCarry.capacity - myCarry.carried) : Infinity;
+  function renderCarry(){
+    const c = myCarry;
+    document.getElementById('carry-count').textContent = c ? `${c.carried} / ${c.capacity}` : '—';
+    document.getElementById('carry-note').textContent = !c ? '' : c.carried > c.capacity
+      ? `${c.wagonName}. Over the limit: you keep what you have, but can't take more until you are under ${c.capacity}.`
+      : c.carried >= c.capacity ? `${c.wagonName}. No room for more.` : `${c.wagonName}. Room for ${c.capacity - c.carried}.`;
+  }
   let owned = {};            // itemId -> quantity in the satchel
   const FALLBACK_ICON = '/assets/items/_fallback/default-item.png';
   const SECTIONS = [
@@ -151,11 +165,13 @@
     if (!Number.isFinite(item.remaining)) return '';
     return soldOut(item) ? `NONE LEFT TODAY · MORE IN ${waitText(item.resetsInMs).toUpperCase()}` : `${item.remaining} LEFT TODAY`;
   }
-  const buyLabel = (item, qty, affordable) => affordable ? (qty > 1 ? `Buy ${qty}` : 'Buy') : (soldOut(item) ? 'Sold out today' : 'Too costly');
+  const buyLabel = (item, qty, affordable) => affordable ? (qty > 1 ? `Buy ${qty}` : 'Buy')
+    : (soldOut(item) ? 'Sold out today' : freeRoom() <= 0 ? 'No room' : 'Too costly');
 
   // Most of this item the player can buy in one purchase (0 if not even one):
-  // the purse, the daily limit and the per-purchase cap, whichever is lowest.
-  const maxAffordable = item => Math.max(0, Math.min(MAX_PER_PURCHASE, leftToday(item), Math.floor(myGold / item.basePrice)));
+  // the purse, the daily limit, the per-purchase cap and the room left to
+  // carry it (D-048), whichever is lowest.
+  const maxAffordable = item => Math.max(0, Math.min(MAX_PER_PURCHASE, leftToday(item), Math.floor(myGold / item.basePrice), freeRoom()));
   const qtyFor = item => Math.max(1, Math.min(chosen.get(item.id) || 1, Math.max(1, maxAffordable(item))));
 
   function card(item){
@@ -178,7 +194,7 @@
             <input class="qty-input" type="number" inputmode="numeric" min="1" max="${Math.max(1, max)}" value="${qty}" ${affordable ? '' : 'disabled'} aria-label="Quantity">
             <button class="qty-btn" data-step="1" ${!affordable || qty >= max ? 'disabled' : ''} aria-label="One more">+</button>
           </div>
-          <button class="qty-max" ${!affordable || qty >= max ? 'disabled' : ''} title="As many as your purse and today's limit allow (up to ${MAX_PER_PURCHASE})">Max</button>
+          <button class="qty-max" ${!affordable || qty >= max ? 'disabled' : ''} title="As many as your purse, today's limit and your room to carry allow (up to ${MAX_PER_PURCHASE})">Max</button>
         </div>
         <div class="item-footer">
           <span class="item-total${affordable || soldOut(item) ? '' : ' short'}">${total.toLocaleString()} g<span class="item-unit">${qty > 1 ? `${item.basePrice} g each` : 'each'}</span></span>
@@ -258,6 +274,8 @@
 
   async function loadStore(){
     const data = await fetch('/api/shop/items').then(r => r.json());
+    myCarry = data.carry || null;
+    renderCarry();
     renderStore(data.items || []);
   }
 
@@ -267,6 +285,7 @@
     qty = Math.max(1, Math.min(MAX_PER_PURCHASE, qty || 1));
     if (qty > leftToday(item)) { showToast(soldOut(item) ? `None left today. More in ${waitText(item.resetsInMs)}.` : `Only ${leftToday(item)} left today.`); return; }
     if (qty * item.basePrice > myGold) { showToast('Not enough gold for that many.'); return; }
+    if (qty > freeRoom()) { showToast(freeRoom() ? `Room for only ${freeRoom()} more, lord.` : 'No room to carry more, lord.'); return; }
     buying = true;
     let data;
     try {

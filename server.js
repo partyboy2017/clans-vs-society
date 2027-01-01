@@ -9,6 +9,7 @@ const { PrismaClient } = require('@prisma/client');
 const admin = require('./admin');
 const { recordGold, recordLevelUp } = require('./analytics');
 const { STORE_LIMIT_PER_ITEM, storeAllowances, reserveStorePurchase, storeLimitMessage } = require('./store-limits');
+const carry = require('./wagon-capacity'); // D-048: carry limits by wagon tier + the Storehouse
 
 const app = express();
 const prisma = new PrismaClient();
@@ -168,6 +169,10 @@ const schemas = {
   inventorySell: z.object({
     inventoryId: id(),
     quantity:    z.coerce.number().int().min(1).optional().default(1),
+  }),
+  stashMove: z.object({
+    itemId:   id(),
+    quantity: z.coerce.number().int().min(1, 'Quantity must be at least 1').max(100000),
   }),
   trainingTrain: z.object({
     stat: z.string().min(1, 'stat is required'),
@@ -1910,16 +1915,15 @@ async function expireListings() {
       const returned = await prisma.$transaction(async (tx) => {
         const gone = await tx.listing.deleteMany({ where: { id: l.id } });
         if (gone.count === 0) return false; // someone else handled it
-        const existing = await tx.inventory.findFirst({ where: { userId: l.sellerId, itemId: l.itemId } });
-        if (existing) {
-          await tx.inventory.update({ where: { id: existing.id }, data: { quantity: { increment: l.quantity } } });
-        } else {
-          await tx.inventory.create({ data: { userId: l.sellerId, itemId: l.itemId, quantity: l.quantity } });
-        }
-        return true;
+        // Carry limit (D-048): what fits goes back to the inventory, the rest
+        // to the Storehouse in Aurelia. Nothing is lost.
+        return carry.giveItems(tx, l.sellerId, [{ itemId: l.itemId, name: l.item.name, qty: l.quantity }], { mode: 'overflow' });
       });
       if (returned) {
-        logActivity(l.sellerId, 'inventory', `Your market listing for ${l.quantity}x ${l.item.name} expired unsold. The items are back in your inventory.`);
+        const stashed = returned.stashed.reduce((t, e) => t + e.qty, 0);
+        logActivity(l.sellerId, 'inventory', stashed
+          ? `Your market listing for ${l.quantity}x ${l.item.name} expired unsold. ${l.quantity - stashed} back in your inventory; ${stashed} sent to the Storehouse in Aurelia (no room to carry them).`
+          : `Your market listing for ${l.quantity}x ${l.item.name} expired unsold. The items are back in your inventory.`);
       }
     } catch (e) {
       logError('expireListings error for listing', l.id, e);
@@ -1990,13 +1994,9 @@ app.post('/api/market/buy', validate(schemas.marketBuy), blockIfDetained, async 
       await recordGold(tx, req.user.id, -found.price, 'market_buy', lref);
       await recordGold(tx, found.sellerId, found.price, 'market_sell', lref);
 
-      // Add item to buyer inventory (upsert-style).
-      const existing = await tx.inventory.findFirst({ where: { userId: req.user.id, itemId: found.itemId } });
-      if (existing) {
-        await tx.inventory.update({ where: { id: existing.id }, data: { quantity: { increment: found.quantity } } });
-      } else {
-        await tx.inventory.create({ data: { userId: req.user.id, itemId: found.itemId, quantity: found.quantity } });
-      }
+      // Add the items to the buyer's inventory. Carry limit (D-048): all of
+      // the listing fits, or the purchase is refused and rolled back.
+      await carry.giveItems(tx, req.user.id, [{ itemId: found.itemId, name: found.item.name, qty: found.quantity }], { mode: 'all' });
 
       return found;
     });
@@ -2006,6 +2006,7 @@ app.post('/api/market/buy', validate(schemas.marketBuy), blockIfDetained, async 
     if (e.code === 'NOT_FOUND')   return res.status(404).json({ error: 'Listing no longer available' });
     if (e.code === 'OWN_LISTING') return res.status(400).json({ error: 'You cannot buy your own listing' });
     if (e.code === 'NO_GOLD')     return res.status(400).json({ error: 'Not enough gold' });
+    if (e.code === 'CARRY_FULL')  return res.status(400).json({ error: carry.carryFullMessage(e), carryFull: true, carried: e.carried, capacity: e.capacity, free: e.free });
     if (e.code === 'P2025')       return res.status(404).json({ error: 'Listing no longer available' });
     logError(e);
     res.status(500).json({ error: 'Something went wrong' });
@@ -2078,7 +2079,10 @@ app.get('/api/inventory', async (req, res) => {
     include: { item: true },
     orderBy: { id: 'asc' },
   });
-  res.json({ inventory });
+  // Carry limit (D-048) and whether the Storehouse is open (in Aurelia).
+  const carryInfo = await carry.carryStatus(prisma, req.user.id);
+  const st = await prisma.stats.findUnique({ where: { userId: req.user.id }, select: { currentCityId: true, travelDestination: true } });
+  res.json({ inventory, carry: carryInfo, atHome: carry.atHome(st) });
 });
 
 app.post('/api/inventory/use', validate(schemas.inventoryId), blockIfDetained, async (req, res) => {
@@ -2162,7 +2166,9 @@ app.get('/api/shop/items', async (req, res) => {
   });
   // Daily limit per item (D-038): limit, remaining, resetsInMs on each item.
   const allow = await storeAllowances(prisma, req.user.id, items);
-  res.json({ items: items.map(i => ({ ...i, ...allow[i.id] })) });
+  // Carry limit (D-048): the page caps quantity by this too.
+  const carryInfo = await carry.carryStatus(prisma, req.user.id);
+  res.json({ items: items.map(i => ({ ...i, ...allow[i.id] })), carry: carryInfo });
 });
 
 app.post('/api/shop/buy', validate(schemas.shopBuy), blockIfDetained, async (req, res) => {
@@ -2191,18 +2197,20 @@ app.post('/api/shop/buy', validate(schemas.shopBuy), blockIfDetained, async (req
       if (deducted.count === 0) throw { code: 'NO_GOLD' };
       await recordGold(tx, req.user.id, -cost, 'shop_buy', `item:${item.id}:${qty}`);
 
-      const existing = await tx.inventory.findFirst({ where: { userId: req.user.id, itemId: item.id } });
-      if (existing) {
-        await tx.inventory.update({ where: { id: existing.id }, data: { quantity: { increment: qty } } });
-      } else {
-        await tx.inventory.create({ data: { userId: req.user.id, itemId: item.id, quantity: qty } });
-      }
+      // Carry limit (D-048): all of it fits, or nothing is bought.
+      await carry.giveItems(tx, req.user.id, [{ itemId: item.id, name: item.name, qty }], { mode: 'all' });
     });
 
     logActivity(req.user.id, 'inventory', `Bought ${qty}x ${item.name} for ${cost} gold.`);
     res.json({ ok: true, itemName: item.name, quantity: qty, cost });
   } catch (e) {
     if (e && e.code === 'NO_GOLD') return res.status(400).json({ error: 'Not enough gold' });
+    if (e && e.code === 'CARRY_FULL') {
+      return res.status(400).json({
+        error: carry.carryFullMessage(e), carryFull: true,
+        carried: e.carried, capacity: e.capacity, free: e.free,
+      });
+    }
     if (e && e.code === 'STORE_LIMIT') {
       return res.status(400).json({
         error: storeLimitMessage(item, e), storeLimit: true,
@@ -2261,6 +2269,72 @@ app.post('/api/inventory/sell', validate(schemas.inventorySell), blockIfDetained
     if (e && e.code === 'NOT_FOUND')   return res.status(404).json({ error: 'Item not found in your inventory' });
     if (e && e.code === 'NOT_ENOUGH')  return res.status(400).json({ error: 'Not enough of that item' });
     logError('/api/inventory/sell error:', e);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+// ─── STOREHOUSE (D-048) ──────────────────────────────────────────────────────
+// Items a lord keeps in Aurelia, outside their carry limit. Deposit and
+// withdraw only in Aurelia (not in another city, not on the road); a
+// withdrawal must fit in what the lord can carry. Both lock the lord's Stats
+// row (wagon-capacity.js), so parallel moves can't duplicate or lose items.
+app.get('/api/stash', async (req, res) => {
+  if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
+  try {
+    await settleTravel(req.user.id);
+    const st = await prisma.stats.findUnique({ where: { userId: req.user.id }, select: { currentCityId: true, travelDestination: true } });
+    if (!st) return res.status(400).json({ error: 'Finish creating your character first.' });
+    const items = await carry.stashContents(prisma, req.user.id);
+    res.json({
+      atHome: carry.atHome(st), items,
+      stored: items.reduce((t, i) => t + i.quantity, 0), stashCapacity: carry.STASH_CAPACITY,
+      carry: await carry.carryStatus(prisma, req.user.id),
+    });
+  } catch (e) {
+    logError('/api/stash error:', e);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+function stashError(res, e, itemName) {
+  if (e && e.code === 'NOT_HOME')   return res.status(400).json({ error: 'The Storehouse is in Aurelia. Return there to use it, lord.', notHome: true });
+  if (e && e.code === 'NOT_ENOUGH') return res.status(400).json({ error: `Not enough ${itemName || 'of that item'}.` });
+  if (e && e.code === 'CARRY_FULL') return res.status(400).json({ error: carry.carryFullMessage(e), carryFull: true, carried: e.carried, capacity: e.capacity, free: e.free });
+  if (e && e.code === 'STASH_FULL') return res.status(400).json({ error: `The Storehouse is full. Room for ${e.free} more.`, stashFull: true });
+  if (e && e.code === 'NO_STATS')   return res.status(400).json({ error: 'Finish creating your character first.' });
+  return null;
+}
+
+app.post('/api/stash/deposit', validate(schemas.stashMove), blockIfDetained, async (req, res) => {
+  if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
+  const { itemId, quantity } = req.body;
+  const item = await prisma.item.findUnique({ where: { id: itemId }, select: { id: true, name: true } });
+  if (!item) return res.status(404).json({ error: 'Item not found' });
+  try {
+    await settleTravel(req.user.id);
+    const r = await prisma.$transaction(tx => carry.depositToStash(tx, req.user.id, itemId, quantity));
+    logActivity(req.user.id, 'inventory', `Stored ${quantity}x ${item.name} in the Storehouse.`);
+    res.json({ ok: true, itemName: item.name, quantity, carried: r.carried, capacity: r.capacity });
+  } catch (e) {
+    if (stashError(res, e, item.name)) return;
+    logError('/api/stash/deposit error:', e);
+    res.status(500).json({ error: 'Something went wrong' });
+  }
+});
+
+app.post('/api/stash/withdraw', validate(schemas.stashMove), blockIfDetained, async (req, res) => {
+  if (!req.isAuthenticated()) return res.status(401).json({ error: 'Not logged in' });
+  const { itemId, quantity } = req.body;
+  const item = await prisma.item.findUnique({ where: { id: itemId }, select: { id: true, name: true } });
+  if (!item) return res.status(404).json({ error: 'Item not found' });
+  try {
+    await settleTravel(req.user.id);
+    const r = await prisma.$transaction(tx => carry.withdrawFromStash(tx, req.user.id, itemId, quantity));
+    logActivity(req.user.id, 'inventory', `Took ${quantity}x ${item.name} from the Storehouse.`);
+    res.json({ ok: true, itemName: item.name, quantity, carried: r.carried, capacity: r.capacity });
+  } catch (e) {
+    if (stashError(res, e, item.name)) return;
+    logError('/api/stash/withdraw error:', e);
     res.status(500).json({ error: 'Something went wrong' });
   }
 });
@@ -3371,6 +3445,7 @@ app.get('/api/wagon/status', async (req, res) => {
         tier: w.tier, name: w.name, desc: w.desc,
         minLevel: w.minLevel, gold: w.gold, materials: w.materials,
         speedMultiplier: w.speedMultiplier,
+        capacity: carry.carryCapacity(w.tier), // D-048: items the lord can carry
         owned, isNext, progress,
       };
     });
@@ -3381,6 +3456,8 @@ app.get('/api/wagon/status', async (req, res) => {
       level: stats.level,
       gold: stats.gold,
       tiers,
+      onFootCapacity: carry.carryCapacity(0),
+      carry: await carry.carryStatus(prisma, req.user.id),
       canUpgrade: !!nextTierConfig
         && stats.level >= nextTierConfig.minLevel
         && stats.gold >= nextTierConfig.gold
@@ -3516,6 +3593,7 @@ app.get('/api/cities/:cityId', async (req, res) => {
       travelingTo:   stats?.travelDestination ?? null,
       tripHours:     tripHours(stats?.currentCityId ?? null, city.id, wagonTier),
       shopItems,
+      carry: await carry.carryStatus(prisma, req.user.id), // D-048
       nearbyZones,
       nearbyRaids,
     });
@@ -3660,6 +3738,11 @@ app.get('/api/wiki', async (req, res) => {
     const mechanics = {
       levelCap:     LEVEL_CAP,
       storeLimitPerItem: STORE_LIMIT_PER_ITEM, // D-038: per item, per lord, rolling 24h
+      // D-048: total items carried, by wagon tier; the Storehouse holds the rest.
+      carryCapacity: [0, ...WAGON_TIERS.map(w => w.tier)].map(t => ({
+        tier: t, name: t ? WAGON_TIERS.find(w => w.tier === t).name : 'On foot', capacity: carry.carryCapacity(t),
+      })),
+      stashCapacity: carry.STASH_CAPACITY,
       xpPerLevel:   xpToNextLevel(1), // XP for the next level = level x this
       energyRegen:  { amount: ENERGY_REGEN_AMOUNT, intervalMinutes: ENERGY_REGEN_INTERVAL_MS / 60000 },
       trainingCooldownMinutes: TRAINING_COOLDOWN_MS / 60000,
@@ -3944,27 +4027,26 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
         await recordGold(tx, req.user.id, talePrice, 'tale_price', `monster:${session.zoneId}`);
 
         // Roll loot drops, if this monster has a loot table.
-        const drops = [];
+        const rolled = [];
         const table = LOOT_TABLES[session.monsterName];
         if (table) {
           for (const entry of table) {
             if (Math.random() < entry.chance * weak.dropPct / 100) {
               const item = await tx.item.findFirst({ where: { name: entry.itemName } });
               if (!item) continue; // item not seeded yet — skip rather than crash
-              const existing = await tx.inventory.findFirst({ where: { userId: req.user.id, itemId: item.id } });
-              if (existing) {
-                await tx.inventory.update({ where: { id: existing.id }, data: { quantity: { increment: entry.qty } } });
-              } else {
-                await tx.inventory.create({ data: { userId: req.user.id, itemId: item.id, quantity: entry.qty } });
-              }
-              drops.push({ name: item.name, qty: entry.qty });
+              rolled.push({ itemId: item.id, name: item.name, qty: entry.qty });
             }
           }
         }
+        // Carry limit (D-048): take what fits; the rest is left behind.
+        const loot = await carry.giveItems(tx, req.user.id, rolled, { mode: 'partial' });
+        const drops = loot.taken.map(d => ({ name: d.name, qty: d.qty }));
+        const leftBehind = loot.left.map(d => ({ name: d.name, qty: d.qty }));
+        const carryAfter = { carried: loot.carried, capacity: loot.capacity, wagonName: loot.wagonName };
 
         await tx.combatSession.delete({ where: { userId: req.user.id } });
 
-        return { won: true, log, goldReward, talePrice, xpReward, drops, skillBonuses, energySpent, monsterName: session.monsterName,
+        return { won: true, log, goldReward, talePrice, xpReward, drops, leftBehind, carry: carryAfter, skillBonuses, energySpent, monsterName: session.monsterName,
                  rewardPct: weak.rewardPct, dropPct: weak.dropPct };
       }
 
@@ -4020,6 +4102,7 @@ app.post('/api/monsters/turn', validate(schemas.monstersTurn), async (req, res) 
       if (result.drops && result.drops.length) {
         msg += ` Found: ${result.drops.map(d => `${d.qty}x ${d.name}`).join(', ')}.`;
       }
+      if (result.leftBehind && result.leftBehind.length) msg += ` ${carry.leftBehindLine(result.leftBehind)}`;
       logActivity(req.user.id, 'monster', msg);
       return res.json({ ...result, ...levelUp });
     }

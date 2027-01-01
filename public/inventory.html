@@ -42,6 +42,14 @@
 
   @media(max-width:1000px){.items-grid{grid-template-columns:repeat(2,1fr);}}
   @media(max-width:600px){.items-grid{grid-template-columns:1fr;}}
+  /* Carry limit and Storehouse (D-048) */
+  .carry-warn{color:var(--rust-bright);font-size:0.85rem;font-style:italic;margin-top:0.3rem;}
+  .stash-cols{display:grid;grid-template-columns:1fr 1fr;gap:1rem;}
+  @media(max-width:800px){.stash-cols{grid-template-columns:1fr;}}
+  .stash-row{display:flex;align-items:center;gap:0.6rem;padding:0.5rem 0;border-bottom:1px solid var(--line);}
+  .stash-row .stash-name{flex:1;font-family:'Cinzel',serif;font-size:0.9rem;color:var(--parchment);}
+  .stash-row .stash-qty{font-family:'JetBrains Mono',monospace;font-size:0.68rem;color:var(--ash);min-width:3.2rem;text-align:right;}
+  .stash-row input{width:3.6rem;background:var(--bg);border:1px solid var(--line);color:var(--bone);font-family:'JetBrains Mono',monospace;font-size:0.72rem;padding:0.3rem;text-align:center;}
 </style>
 </head>
 <body>
@@ -79,9 +87,24 @@
       </div>
     </div>
 
+    <div class="resource-card" style="margin-bottom:1rem;">
+      <div class="resource-label">Carrying <span id="carry-wagon">—</span></div>
+      <div class="bar-track"><div class="bar-fill bar-energy" id="carry-bar" style="width:0%"></div></div>
+      <div class="resource-value" id="carry-text">— / —</div>
+      <div class="carry-warn" id="carry-warn" style="display:none;"></div>
+    </div>
+
     <div class="tabs">
       <button class="tab active" id="tab-items" onclick="switchTab('items')">Your Items</button>
+      <button class="tab" id="tab-stash" onclick="switchTab('stash')">Storehouse</button>
       <button class="tab" id="tab-equipment" onclick="switchTab('equipment')">Equipment</button>
+    </div>
+
+    <div id="pane-stash" style="display:none;">
+      <div class="panel">
+        <div class="panel-title">Storehouse — Aurelia</div>
+        <div id="stash-body" style="color:var(--ash);font-style:italic;">Loading...</div>
+      </div>
     </div>
 
     <div id="pane-equipment" style="display:none;">
@@ -208,10 +231,90 @@
   const FALLBACK_ICON = '/assets/items/_fallback/default-item.png';
 
   function switchTab(tab){
-    document.getElementById('tab-items').classList.toggle('active', tab === 'items');
-    document.getElementById('tab-equipment').classList.toggle('active', tab === 'equipment');
-    document.getElementById('pane-items').style.display = tab === 'items' ? 'block' : 'none';
-    document.getElementById('pane-equipment').style.display = tab === 'equipment' ? 'block' : 'none';
+    for (const t of ['items', 'stash', 'equipment']) {
+      document.getElementById(`tab-${t}`).classList.toggle('active', tab === t);
+      document.getElementById(`pane-${t}`).style.display = tab === t ? 'block' : 'none';
+    }
+    if (tab === 'stash') loadStash();
+  }
+
+  // ── Carry limit (D-048) ──
+  let myCarry = null, myInventory = [];
+  function renderCarry(c){
+    myCarry = c || null;
+    if (!c) return;
+    document.getElementById('carry-wagon').textContent = c.wagonName;
+    document.getElementById('carry-text').textContent = `Carrying ${c.carried} / ${c.capacity}`;
+    document.getElementById('carry-bar').style.width = `${Math.min(100, Math.round(c.carried / Math.max(1, c.capacity) * 100))}%`;
+    const warn = document.getElementById('carry-warn');
+    const msg = c.carried > c.capacity
+      ? `Over the limit by ${c.carried - c.capacity}. You keep everything, but you can't take more items until you are under ${c.capacity}. Sell, use or store items in Aurelia's Storehouse.`
+      : c.carried >= c.capacity ? 'Full. Loot that does not fit is left behind; stores and the market will not sell you more.' : '';
+    warn.textContent = msg; warn.style.display = msg ? 'block' : 'none';
+  }
+
+  // ── Storehouse (Aurelia only) ──
+  function stashRow(kind, itemId, name, qty, max){
+    const label = kind === 'deposit' ? 'Store' : 'Take';
+    return `<div class="stash-row">
+      <span class="stash-name">${escHtml(name)}</span>
+      <span class="stash-qty">${qty}</span>
+      <input type="number" inputmode="numeric" min="1" max="${Math.max(1, max)}" value="${Math.max(1, Math.min(qty, max))}" data-qty-for="${kind}-${itemId}" ${max < 1 ? 'disabled' : ''} aria-label="Quantity">
+      <button class="item-btn ${kind === 'deposit' ? 'sell' : 'buy'}" data-stash="${kind}" data-item-id="${itemId}" data-item-name="${escHtml(name)}" ${max < 1 ? 'disabled' : ''}>${label}</button>
+    </div>`;
+  }
+
+  async function loadStash(){
+    const body = document.getElementById('stash-body');
+    let data;
+    try { data = await fetch('/api/stash').then(r => r.json()); } catch(e){ body.textContent = 'Could not open the Storehouse.'; return; }
+    if (data.error) { body.textContent = data.error; return; }
+    if (data.carry) renderCarry(data.carry);
+    if (!data.atHome) {
+      body.innerHTML = `The Storehouse is in Aurelia. Return there to store or take items. Stored now: ${data.stored} item${data.stored === 1 ? '' : 's'}.`;
+      return;
+    }
+    const free = myCarry ? Math.max(0, myCarry.capacity - myCarry.carried) : 0;
+    // Carried items, one row per item (rows of the same item are added up).
+    const carried = new Map();
+    for (const inv of myInventory) {
+      const c = carried.get(inv.itemId) || { name: inv.item.name, qty: 0 };
+      c.qty += inv.quantity; carried.set(inv.itemId, c);
+    }
+    const cap = data.stashCapacity == null ? 'no limit' : `${data.stored} / ${data.stashCapacity}`;
+    body.innerHTML = `
+      <div style="font-style:normal;margin-bottom:0.8rem;">Stored: ${data.stored} (${cap}). Items here do not count toward what you carry. Taking items out needs room: ${free} free.</div>
+      <div class="stash-cols">
+        <div>
+          <div class="resource-label">Carried — store</div>
+          ${carried.size ? [...carried].map(([id, c]) => stashRow('deposit', id, c.name, c.qty, c.qty)).join('') : '<div class="empty-state">Nothing carried.</div>'}
+        </div>
+        <div>
+          <div class="resource-label">In the Storehouse — take</div>
+          ${data.items.length ? data.items.map(i => stashRow('withdraw', i.itemId, i.name, i.quantity, Math.min(i.quantity, free))).join('') : '<div class="empty-state">The Storehouse is empty.</div>'}
+        </div>
+      </div>`;
+    body.querySelectorAll('button[data-stash]').forEach(btn => btn.addEventListener('click', () => {
+      const inp = body.querySelector(`input[data-qty-for="${btn.dataset.stash}-${btn.dataset.itemId}"]`);
+      moveStash(btn.dataset.stash, Number(btn.dataset.itemId), btn.dataset.itemName, parseInt(inp && inp.value, 10));
+    }));
+  }
+
+  let moving = false;
+  async function moveStash(kind, itemId, itemName, qty){
+    if (moving) return;
+    if (!Number.isFinite(qty) || qty < 1) { showToast('Enter a quantity.'); return; }
+    moving = true;
+    try {
+      const data = await apiPost(`/api/stash/${kind}`, { itemId, quantity: qty });
+      addLog(kind === 'deposit'
+        ? `Stored <span class="loss">${qty}× ${escHtml(itemName)}</span> in the Storehouse.`
+        : `Took <span class="gain">${qty}× ${escHtml(itemName)}</span> from the Storehouse.`);
+      showToast(data.carried != null ? `Carrying ${data.carried} / ${data.capacity}` : 'Done');
+    } catch(e){ showToast(e.message); }
+    await loadInventory();
+    await loadStash();
+    moving = false;
   }
 
   function itemIconHtml(iconPath){
@@ -255,7 +358,9 @@
   async function loadInventory(){
     const res = await fetch('/api/inventory');
     const data = await res.json();
-    renderInventory(data.inventory || []);
+    myInventory = data.inventory || [];
+    renderCarry(data.carry);
+    renderInventory(myInventory);
   }
 
   async function useItem(inventoryId, itemName){

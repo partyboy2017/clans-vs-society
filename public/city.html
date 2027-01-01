@@ -331,7 +331,21 @@
     shopLeft.set(itemId, i);
   }
 
+  // Carry limit (D-048): total items the lord carries, by wagon.
+  let myCarry = null;
+  function carryText(){
+    if (!myCarry) return '&nbsp;';
+    const t = `Carrying ${myCarry.carried} / ${myCarry.capacity} (${esc(myCarry.wagonName)})`;
+    return myCarry.carried >= myCarry.capacity ? `${t} · No room for more` : t;
+  }
+  function setCarry(c){
+    if (c) myCarry = c;
+    const el = document.getElementById('carry-line');
+    if (el) el.innerHTML = carryText();
+  }
+
   function renderCity(city){
+    myCarry = city.carry || null;
     city.shopItems.forEach(i => shopLeft.set(i.id, { remaining: i.remaining, resetsInMs: i.resetsInMs }));
     const shopHtml = city.shopItems.length ? `
       <div class="shop-grid">
@@ -374,6 +388,7 @@
     document.getElementById('content').innerHTML = `
       ${loreCard(city, `About ${city.name}`)}
       ${section('Local Shop')}
+      <div class="shop-left" id="carry-line">${carryText()}</div>
       ${shopHtml}
       ${section('Nearby Hunting Grounds')}
       ${zonesHtml}
@@ -390,6 +405,7 @@
     const left = shopLeft.get(itemId);
     if (left && Number.isFinite(left.remaining) && left.remaining <= 0) { showToast(`None left today. More in ${waitText(left.resetsInMs)}.`); return; }
     if (myGold < price) { showToast('Not enough gold.'); return; }
+    if (myCarry && myCarry.carried >= myCarry.capacity) { showToast(`No room to carry more, lord. Carrying ${myCarry.carried} / ${myCarry.capacity}.`); return; }
     try {
       const res = await fetch('/api/shop/buy', {
         method: 'POST',
@@ -399,8 +415,10 @@
       const data = await res.json();
       if (!res.ok) {
         if (data.storeLimit) setLeft(itemId, data.remaining, data.resetsInMs);
+        if (data.carryFull && myCarry) setCarry({ ...myCarry, carried: data.carried, capacity: data.capacity });
         showToast(data.error); return;
       }
+      if (myCarry) setCarry({ ...myCarry, carried: myCarry.carried + 1 });
       if (left && Number.isFinite(left.remaining)) setLeft(itemId, left.remaining - 1, left.resetsInMs || 24 * 3600e3);
       showToast(`Purchased: ${name}`);
       myGold -= price;
